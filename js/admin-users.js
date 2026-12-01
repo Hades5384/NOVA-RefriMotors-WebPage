@@ -109,7 +109,7 @@ const NovaUsers = (function () {
         const clean = (enteredPassword || '').trim();
         if (stationId === 'MASTER') {
             const masterPin = getMasterPin();
-            return clean === masterPin || clean === '1005';
+            return clean === masterPin;
         }
         const expected = PASSWORDS[stationId] || stationId;
         return clean.toUpperCase() === expected.toUpperCase();
@@ -170,6 +170,17 @@ const NovaUsers = (function () {
     }
 
     function lockTerminal() {
+        const current = getCurrentUser();
+        if (typeof NovaDB !== 'undefined' && NovaDB.logSecurityEvent && current) {
+            NovaDB.logSecurityEvent({
+                usuario: current.id,
+                modulo: 'Control de Acceso',
+                accion: 'Bloqueo de Terminal',
+                documento: current.title || current.id,
+                detalles: `Sesión bloqueada manualmente por ${current.name}`,
+                nivel: 'info'
+            });
+        }
         sessionStorage.removeItem(STORAGE_KEY_AUTH);
         showLoginGate();
     }
@@ -219,7 +230,9 @@ const NovaUsers = (function () {
             if (saved && USERS[saved]) {
                 return USERS[saved];
             }
-        } catch (e) {}
+        } catch (e) {
+            console.warn('[NovaUsers] Error leyendo usuario actual:', e);
+        }
         return USERS['MASTER'];
     }
 

@@ -44,6 +44,18 @@ const NovaDB = (function () {
     // Registro en memoria de pedidos descartados/atendidos para prevenir resurrección en sondeos
     const _discardedOrders = new Set();
 
+    function _broadcastLocalEvent(payload) {
+        try {
+            if (typeof BroadcastChannel !== 'undefined') {
+                const bc = new BroadcastChannel('nova_pos_channel');
+                bc.postMessage(payload);
+                bc.close();
+            }
+        } catch (e) {
+            console.warn('[NovaDB] BroadcastChannel no disponible:', e);
+        }
+    }
+
     function _read(key, fallback) {
         try {
             const raw = localStorage.getItem(STORAGE_KEY_PREFIX + key);
@@ -72,27 +84,25 @@ const NovaDB = (function () {
             _write('settings', DEFAULT_SETTINGS);
         }
 
-        // Clientes: inicializar o depurar registros demo antiguos
+        // Clientes: inicializar solo si no existe lista aún (sin borrar clientes reales)
         let currentCust = _read('customers', null);
         if (!currentCust) {
             _write('customers', DEFAULT_CUSTOMERS);
         } else {
-            const cleanedCust = currentCust.filter(c => c.id !== 'CLI-002' && c.id !== 'CLI-003' && !c.nombre?.includes('Serviluz') && !c.nombre?.includes('Luis González'));
+            const cleanedCust = currentCust.filter(c => !(
+                (c.id === 'CLI-002' && c.nombre && c.nombre.includes('Serviluz')) ||
+                (c.id === 'CLI-003' && c.nombre && c.nombre.includes('Luis González'))
+            ));
             if (cleanedCust.length === 0) cleanedCust.push(DEFAULT_CUSTOMERS[0]);
             if (cleanedCust.length !== currentCust.length) {
                 _write('customers', cleanedCust);
             }
         }
 
-        // Proveedores: inicializar o depurar proveedores demo antiguos
+        // Proveedores: inicializar si no existe lista aún
         let currentSupp = _read('suppliers', null);
         if (!currentSupp) {
             _write('suppliers', DEFAULT_SUPPLIERS);
-        } else {
-            const cleanedSupp = currentSupp.filter(s => !s.razonSocial?.includes('Steinmann') && !s.razonSocial?.includes('Maxwell') && !s.razonSocial?.includes('Exceline') && !s.razonSocial?.includes('Gases Refrigerantes'));
-            if (cleanedSupp.length !== currentSupp.length) {
-                _write('suppliers', cleanedSupp);
-            }
         }
 
         if (!_read('sales', null)) {
@@ -129,8 +139,14 @@ const NovaDB = (function () {
         _checkActiveCashShift();
     }
 
-    function _isStandardSku(sku) {
-        return /^[A-Z]{3}\d{3}$/.test(String(sku || '').trim().toUpperCase());
+    const STANDARD_SKU_REGEX = /^[A-Z]{3}-?\d{3}$/;
+    // SKUs históricos reales del catálogo maestro que llevan sufijo de especificación técnica
+    const LEGACY_CATALOG_SKUS = new Set(['CAP-S75', 'QMC013-RBV', 'QMC006-RBV']);
+
+    function isValidSku(sku, strictNew = false) {
+        const s = String(sku || '').trim();
+        if (STANDARD_SKU_REGEX.test(s)) return true;
+        return !strictNew && LEGACY_CATALOG_SKUS.has(s);
     }
 
     function _purgeNonStandardSkus() {
@@ -138,14 +154,14 @@ const NovaDB = (function () {
         const keys = Object.keys(inv);
         let removed = 0;
         keys.forEach(k => {
-            if (!_isStandardSku(k)) {
+            if (!isValidSku(k)) {
                 delete inv[k];
                 removed++;
             }
         });
         if (removed > 0) {
             _write('inventory', inv);
-            console.log(`[NovaDB] Purgados ${removed} SKUs no estándar (fuera de regla 3 letras + 3 números).`);
+            console.log(`[NovaDB] Purgados ${removed} SKUs no estándar (fuera de regla 3 letras mayúsculas + guion opcional + 3 números).`);
         }
     }
 
@@ -167,6 +183,7 @@ const NovaDB = (function () {
 
         let modified = false;
         Object.keys(inv).forEach(id => {
+            if (inv[id] && (inv[id].inhabilitado || inv[id].activo === false)) return;
             const cleanName = cleanMap[id];
             if (cleanName && inv[id].name !== cleanName) {
                 inv[id].name = cleanName;
@@ -199,10 +216,14 @@ const NovaDB = (function () {
                             parentId: p.id,
                             name: v.name || `${p.name} (${v.name})`,
                             category: p.category,
+                            costoCompra: typeof v.costoCompra === 'number' ? v.costoCompra : 0,
                             stock: 12, // Stock inicial configurable
                             stockMinimo: 3,
                             ubicacion: "Pasillo 1 - Estante A"
                         };
+                        modified = true;
+                    } else if (!inv[vCode].inhabilitado && inv[vCode].activo !== false && (typeof inv[vCode].costoCompra !== 'number' || inv[vCode].costoCompra <= 0) && typeof v.costoCompra === 'number' && v.costoCompra > 0) {
+                        inv[vCode].costoCompra = v.costoCompra;
                         modified = true;
                     }
                 });
@@ -213,10 +234,14 @@ const NovaDB = (function () {
                         parentId: null,
                         name: p.name,
                         category: p.category,
+                        costoCompra: typeof p.costoCompra === 'number' ? p.costoCompra : 0,
                         stock: 15, // Stock inicial configurable
                         stockMinimo: 4,
                         ubicacion: "Almacén Central"
                     };
+                    modified = true;
+                } else if (!inv[p.id].inhabilitado && inv[p.id].activo !== false && (typeof inv[p.id].costoCompra !== 'number' || inv[p.id].costoCompra <= 0) && typeof p.costoCompra === 'number' && p.costoCompra > 0) {
+                    inv[p.id].costoCompra = p.costoCompra;
                     modified = true;
                 }
             }
@@ -229,7 +254,7 @@ const NovaDB = (function () {
 
     function _checkActiveCashShift() {
         let shifts = _read('cash_shifts', []);
-        const active = shifts.find(s => s.estado === 'abierta');
+        const active = shifts.find(_isShiftOpen);
         if (!active) {
             const newShift = {
                 id: 'TURNO-' + Date.now().toString().slice(-6),
@@ -290,7 +315,7 @@ const NovaDB = (function () {
         const inv = _read('inventory', {});
         let cleaned = false;
         Object.keys(inv).forEach(k => {
-            if (!_isStandardSku(k)) {
+            if (!isValidSku(k)) {
                 delete inv[k];
                 cleaned = true;
             }
@@ -330,7 +355,7 @@ const NovaDB = (function () {
         return key ? (parseInt(inv[key].stock) || 0) : 0;
     }
 
-    function setStock(productId, newQty, reason = "Ajuste manual de almacén") {
+    function setStock(productId, newQty, reason = "Ajuste manual de almacén", responsable = "", tipo = "") {
         const inv = getInventory();
         const qty = parseInt(newQty);
         if (isNaN(qty) || qty < 0) return false;
@@ -349,6 +374,8 @@ const NovaDB = (function () {
                 diff: qty - oldStock,
                 reason,
                 motivo: reason,
+                ...(tipo ? { tipo } : {}),
+                responsable: responsable || 'Responsable',
                 timestamp: new Date().toISOString()
             });
             return true;
@@ -392,14 +419,14 @@ const NovaDB = (function () {
         if (isNaN(qty) || qty <= 0) return false;
 
         let key = _resolveInvKey(inv, productId) || productId;
-        if (!inv[key] && typeof window !== 'undefined' && Array.isArray(window.products)) {
-            const p = window.products.find(x => x && x.id === productId);
+        if (!inv[key] && isValidSku(productId) && typeof window !== 'undefined' && Array.isArray(window.products)) {
+            const p = window.products.find(x => x && x.id === productId && !x.variants);
             if (p) {
                 inv[p.id] = { ...p, stock: 0 };
                 key = p.id;
             }
         }
-        if (inv[key]) {
+        if (inv[key] && !inv[key].inhabilitado && inv[key].activo !== false) {
             const oldStock = parseInt(inv[key].stock) || 0;
             const newStock = oldStock + qty;
             inv[key].stock = newStock;
@@ -425,8 +452,18 @@ const NovaDB = (function () {
     }
 
     function addNewProduct(prodData) {
+        const rawCode = String((prodData && prodData.id) || '').trim();
+        if (!rawCode || /[a-z]/.test(rawCode) || !isValidSku(rawCode, true)) {
+            console.warn('[NovaDB] Código SKU rechazado por formato o minúsculas:', rawCode);
+            return null;
+        }
         const inv = getInventory();
-        const code = (prodData.id || ('PROD-' + Date.now().toString().slice(-4))).toUpperCase().trim();
+        const code = rawCode;
+        const existingKey = Object.keys(inv).find(k => k.trim().toUpperCase() === code);
+        if (existingKey) {
+            console.warn('[NovaDB] Intento de sobrescribir SKU existente bloqueado:', code);
+            return null;
+        }
         const initialStock = parseInt(prodData.stock) || 0;
         const cost = parseFloat(prodData.costoCompra) || 0;
         const util = (prodData.porcentajeUtilidad !== undefined && !isNaN(prodData.porcentajeUtilidad)) ? parseFloat(prodData.porcentajeUtilidad) : 30;
@@ -495,7 +532,9 @@ const NovaDB = (function () {
                     deleted.push(productId);
                     _write('deleted_products', deleted);
                 }
-            } catch (e) {}
+            } catch (e) {
+                console.warn('[NovaDB] No se pudo registrar eliminación en deleted_products:', e);
+            }
             if (typeof window.products !== 'undefined' && Array.isArray(window.products)) {
                 window.products = window.products.filter(p => p.id !== productId);
                 window.products.forEach(p => {
@@ -548,6 +587,7 @@ const NovaDB = (function () {
         const inv = getInventory();
         let target = inv[productId];
         if (!target) {
+            if (!isValidSku(productId)) return false;
             target = {
                 id: productId,
                 name: updates.name || productId,
@@ -563,18 +603,47 @@ const NovaDB = (function () {
         const oldCosto = parseFloat(target.costoCompra) || 0;
         const oldUtil = parseFloat(target.porcentajeUtilidad) || 0;
         const oldPrice = parseFloat(target.precioFinalUSD) || 0;
+        const oldStock = parseInt(target.stock) || 0;
 
-        if (updates.name !== undefined) target.name = updates.name.trim();
-        if (updates.descripcionDetallada !== undefined) {
-            target.descripcionDetallada = updates.descripcionDetallada.trim();
-            target.description = updates.descripcionDetallada.trim();
+        if (updates.inhabilitado === true) {
+            target.inhabilitado = true;
+            target.activo = false;
+            target.name = '';
+            target.descripcionDetallada = '';
+            target.description = '';
+            target.costoCompra = 0;
+            target.porcentajeUtilidad = 0;
+            target.precioFinalUSD = 0;
+            target.stock = 0;
+            target.oferta = null;
+            if (oldStock > 0) {
+                _logStockMovement({
+                    productoId: productId,
+                    oldStock,
+                    newStock: 0,
+                    diff: -oldStock,
+                    reason: 'Inhabilitación de código de producto',
+                    responsable: updates.usuario || user || 'Responsable',
+                    timestamp: new Date().toISOString()
+                });
+            }
+        } else {
+            if (updates.inhabilitado === false) {
+                target.inhabilitado = false;
+                target.activo = true;
+            }
+            if (updates.name !== undefined) target.name = updates.name.trim();
+            if (updates.descripcionDetallada !== undefined) {
+                target.descripcionDetallada = updates.descripcionDetallada.trim();
+                target.description = updates.descripcionDetallada.trim();
+            }
+            if (updates.category !== undefined) target.category = updates.category;
+            if (updates.costoCompra !== undefined) target.costoCompra = parseFloat(updates.costoCompra) || 0;
+            if (updates.porcentajeUtilidad !== undefined) target.porcentajeUtilidad = parseFloat(updates.porcentajeUtilidad) || 0;
+            if (updates.iva !== undefined) target.iva = parseFloat(updates.iva) || 0;
+            if (updates.precioFinalUSD !== undefined) target.precioFinalUSD = parseFloat(updates.precioFinalUSD) || 0;
+            if (updates.oferta !== undefined) target.oferta = updates.oferta;
         }
-        if (updates.category !== undefined) target.category = updates.category;
-        if (updates.costoCompra !== undefined) target.costoCompra = parseFloat(updates.costoCompra) || 0;
-        if (updates.porcentajeUtilidad !== undefined) target.porcentajeUtilidad = parseFloat(updates.porcentajeUtilidad) || 0;
-        if (updates.iva !== undefined) target.iva = parseFloat(updates.iva) || 0;
-        if (updates.precioFinalUSD !== undefined) target.precioFinalUSD = parseFloat(updates.precioFinalUSD) || 0;
-        if (updates.oferta !== undefined) target.oferta = updates.oferta;
 
         _write('inventory', inv);
 
@@ -600,6 +669,23 @@ const NovaDB = (function () {
 
         if (typeof window.products !== 'undefined' && Array.isArray(window.products)) {
             const updateItem = (item) => {
+                if (updates.inhabilitado === true) {
+                    item.inhabilitado = true;
+                    item.activo = false;
+                    item.name = '';
+                    item.descripcionDetallada = '';
+                    item.description = '';
+                    item.costoCompra = 0;
+                    item.porcentajeUtilidad = 0;
+                    item.price = 0;
+                    item.precioVentaUSD = 0;
+                    item.stock = 0;
+                    return;
+                }
+                if (updates.inhabilitado === false) {
+                    item.inhabilitado = false;
+                    item.activo = true;
+                }
                 if (updates.name !== undefined) item.name = updates.name.trim();
                 if (updates.descripcionDetallada !== undefined) {
                     item.descripcionDetallada = updates.descripcionDetallada.trim();
@@ -670,6 +756,7 @@ const NovaDB = (function () {
             items: saleData.items || [],
             tipoPrecio: saleData.tipoPrecio || 'publico',
             descuentoDivisas: !!saleData.descuentoDivisas,
+            modoMayor: !!saleData.modoMayor,
             tipoDocumento: docType, // 'factura' | 'presupuesto' | 'nota_entrega'
             tasaBCV: saleData.tasaBCV || getSettings().tasaBCV,
             totalUSD: saleData.totalUSD || 0,
@@ -747,13 +834,7 @@ const NovaDB = (function () {
         _write('sale_voids', voidLogs);
 
         // Notificar por BroadcastChannel si aplica
-        try {
-            if (typeof BroadcastChannel !== 'undefined') {
-                const bc = new BroadcastChannel('nova_pos_channel');
-                bc.postMessage({ type: 'SALE_VOIDED', saleId: sale.id });
-                bc.close();
-            }
-        } catch (e) {}
+        _broadcastLocalEvent({ type: 'SALE_VOIDED', saleId: sale.id });
 
         return { success: true, sale, voidEntry };
     }
@@ -938,13 +1019,7 @@ const NovaDB = (function () {
         _write('held_sales', held);
 
         // Notificar en tiempo real a otras pestañas/ventanas abiertas en este equipo
-        try {
-            if (typeof BroadcastChannel !== 'undefined') {
-                const bc = new BroadcastChannel('nova_pos_channel');
-                bc.postMessage({ type: 'HELD_SALES_UPDATED', hold: newHold });
-                bc.close();
-            }
-        } catch (e) {}
+        _broadcastLocalEvent({ type: 'HELD_SALES_UPDATED', hold: newHold });
 
         return newHold;
     }
@@ -957,13 +1032,7 @@ const NovaDB = (function () {
             held = held.filter(h => h.id !== holdId);
             _write('held_sales', held);
 
-            try {
-                if (typeof BroadcastChannel !== 'undefined') {
-                    const bc = new BroadcastChannel('nova_pos_channel');
-                    bc.postMessage({ type: 'HELD_SALES_RELEASED', holdId });
-                    bc.close();
-                }
-            } catch (e) {}
+            _broadcastLocalEvent({ type: 'HELD_SALES_RELEASED', holdId });
 
             return target;
         }
@@ -976,13 +1045,7 @@ const NovaDB = (function () {
         held = held.filter(h => h.id !== holdId);
         _write('held_sales', held);
 
-        try {
-            if (typeof BroadcastChannel !== 'undefined') {
-                const bc = new BroadcastChannel('nova_pos_channel');
-                bc.postMessage({ type: 'HELD_SALES_DELETED', holdId });
-                bc.close();
-            }
-        } catch (e) {}
+        _broadcastLocalEvent({ type: 'HELD_SALES_DELETED', holdId });
 
         return true;
     }
@@ -1064,16 +1127,21 @@ const NovaDB = (function () {
         return active;
     }
 
+    function _isShiftOpen(s) {
+        return !!(s && (s.estado === 'abierta' || s.estado === 'abierto'));
+    }
+
     function getActiveShift() {
         reconcileActiveShiftSales();
         const shifts = getCashShifts();
-        return shifts.find(s => s.estado === 'abierta') || null;
+        return shifts.find(_isShiftOpen) || null;
     }
 
     function _addSaleToActiveShift(saleId) {
         const shifts = getCashShifts();
-        const activeIdx = shifts.findIndex(s => s.estado === 'abierta');
+        const activeIdx = shifts.findIndex(_isShiftOpen);
         if (activeIdx !== -1) {
+            if (!Array.isArray(shifts[activeIdx].ventasIds)) shifts[activeIdx].ventasIds = [];
             if (!shifts[activeIdx].ventasIds.includes(saleId)) {
                 shifts[activeIdx].ventasIds.push(saleId);
                 _write('cash_shifts', shifts);
@@ -1117,7 +1185,7 @@ const NovaDB = (function () {
     function closeActiveShift(reconciliation) {
         reconcileActiveShiftSales();
         const shifts = getCashShifts();
-        const idx = shifts.findIndex(s => s.estado === 'abierta');
+        const idx = shifts.findIndex(_isShiftOpen);
         if (idx === -1) return null;
 
         const shift = shifts[idx];
@@ -1169,6 +1237,10 @@ const NovaDB = (function () {
         shift.totalesPorMetodo = totalesPorMetodo;
         shift.totalVentasUSD = totalVentasUSD;
         shift.totalVentasBs = totalVentasBs;
+        shift.tasaBCV = parseFloat(getSettings().tasaBCV) || 917.78;
+        shift.usuario = (typeof window !== 'undefined' && window.NovaUsers && window.NovaUsers.getCurrentUser)
+            ? (window.NovaUsers.getCurrentUser()?.name || 'MASTER')
+            : 'MASTER';
         shift.arqueoFisico = reconciliation; // Conteo real en gaveta vs sistema
         _write('cash_shifts', shifts);
 
@@ -1212,18 +1284,30 @@ const NovaDB = (function () {
         return list;
     }
 
+    function _nextGeneratedId(prefix) {
+        return prefix + '-' + Date.now().toString(36).toUpperCase().slice(-5) + '-' + Math.random().toString(36).slice(2, 5).toUpperCase();
+    }
+
     function saveCustomer(customer) {
         const list = getCustomers();
-        const existingIdx = list.findIndex(c => (customer.id && c.id === customer.id) || (customer.rif && c.rif && c.rif.toUpperCase() === customer.rif.toUpperCase()));
+        let existingIdx = customer.id ? list.findIndex(c => c.id === customer.id) : -1;
+        if (existingIdx === -1 && customer._updateByRif && customer.rif) {
+            const normTarget = customer.rif.toUpperCase().replace(/[^A-Z0-9]/g, '');
+            existingIdx = list.findIndex(c => c.id !== 'CLI-001' && c.id !== 'CLI-TALLER' && c.rif && c.rif.toUpperCase().replace(/[^A-Z0-9]/g, '') === normTarget);
+        }
         if (existingIdx !== -1) {
             list[existingIdx] = Object.assign({}, list[existingIdx], customer);
             if (customer.direccion) list[existingIdx].direccion = customer.direccion;
-        } else {
-            customer.id = customer.id || 'CLI-' + (list.length + 1).toString().padStart(3, '0');
-            list.push(customer);
+            delete list[existingIdx]._updateByRif;
+            _write('customers', list);
+            return list[existingIdx];
         }
+        const saved = Object.assign({}, customer);
+        delete saved._updateByRif;
+        saved.id = saved.id || _nextGeneratedId('CLI');
+        list.push(saved);
         _write('customers', list);
-        return customer;
+        return saved;
     }
 
     function deleteCustomer(customerId) {
@@ -1272,7 +1356,11 @@ const NovaDB = (function () {
 
     function registerPurchase(purchaseData) {
         const purchases = getPurchases();
-        const purId = 'COM-' + (purchases.length + 1).toString().padStart(4, '0');
+        const maxComNum = purchases.reduce((max, p) => {
+            const m = String(p && p.id || '').match(/COM-(\d+)/);
+            return m ? Math.max(max, parseInt(m[1], 10)) : max;
+        }, purchases.length);
+        const purId = 'COM-' + (maxComNum + 1).toString().padStart(4, '0');
         const now = new Date();
         const fechaHoraStr = now.toLocaleDateString('es-VE') + ' ' + now.toLocaleTimeString('es-VE', { hour: '2-digit', minute: '2-digit' });
 
@@ -1294,28 +1382,49 @@ const NovaDB = (function () {
             fechaVencimiento: purchaseData.fechaVencimiento || ''
         };
 
-        const inv = getInventory();
-        let invChanged = false;
-
-        // Aumentar stock de cada ítem comprado y registrar costo actual, costo anterior y fecha de última carga
+        // 1. Aumentar existencias primero con addStock para evitar sobrescribir stock con snapshot antiguo
         record.items.forEach(item => {
             const qty = parseInt(item.cantidad) || 0;
             if (qty > 0) {
                 addStock(item.id, qty, `Compra ${record.id} (${record.proveedorNombre})`);
             }
+        });
 
+        // 2. Leer inventario ya actualizado con el stock nuevo para registrar costos y trazabilidad
+        const inv = getInventory();
+        const settings = getSettings();
+        const defaultUtil = settings.porcentajeUtilidad
+            ? (settings.porcentajeUtilidad >= 1 ? (settings.porcentajeUtilidad - 1) * 100 : settings.porcentajeUtilidad * 100)
+            : 30;
+        const defaultIva = settings.porcentajeIva
+            ? (settings.porcentajeIva >= 1 ? (settings.porcentajeIva - 1) * 100 : settings.porcentajeIva * 100)
+            : 16;
+        let invChanged = false;
+
+        record.items.forEach(item => {
+            const qty = parseInt(item.cantidad) || 0;
             const newCost = (typeof item.costoCompra === 'number' && item.costoCompra > 0)
                 ? item.costoCompra
                 : (parseFloat(item.costoCompra) || 0);
 
             let key = _resolveInvKey(inv, item.id) || item.id;
-            if (!inv[key] && typeof window !== 'undefined' && Array.isArray(window.products)) {
-                const p = window.products.find(x => x && x.id === item.id);
-                if (p) inv[key] = { ...p, stock: 0 };
+            if (!inv[key] && isValidSku(item.id) && typeof window !== 'undefined' && Array.isArray(window.products)) {
+                const p = window.products.find(x => x && x.id === item.id && !x.variants);
+                if (p) inv[key] = { ...p, stock: qty > 0 ? qty : 0 };
             }
 
             if (inv[key]) {
-                const prevCost = typeof inv[key].costoCompra === 'number' ? inv[key].costoCompra : 0;
+                let prevCost = (typeof inv[key].costoCompra === 'number' && inv[key].costoCompra > 0) ? inv[key].costoCompra : 0;
+                if (prevCost <= 0 && !inv[key].inhabilitado && inv[key].activo !== false && typeof window !== 'undefined' && Array.isArray(window.products)) {
+                    for (const cp of window.products) {
+                        if (cp.id === key && typeof cp.costoCompra === 'number' && cp.costoCompra > 0) { prevCost = cp.costoCompra; break; }
+                        if (cp.variants) {
+                            const cv = cp.variants.find(vx => vx.id === key);
+                            if (cv && typeof cv.costoCompra === 'number' && cv.costoCompra > 0) { prevCost = cv.costoCompra; break; }
+                        }
+                    }
+                }
+                const oldPrice = typeof inv[key].precioFinalUSD === 'number' ? inv[key].precioFinalUSD : 0;
                 item.costoAnterior = +prevCost.toFixed(2);
                 item.diferenciaCosto = (newCost > 0 && prevCost > 0) ? +(newCost - prevCost).toFixed(2) : 0;
                 item.impactoTotal = +(item.diferenciaCosto * qty).toFixed(2);
@@ -1326,6 +1435,25 @@ const NovaDB = (function () {
                         inv[key].costoAnterior = prevCost;
                     }
                     inv[key].costoCompra = newCost;
+                    const u = (typeof inv[key].porcentajeUtilidad === 'number') ? inv[key].porcentajeUtilidad : defaultUtil;
+                    const v = (typeof inv[key].iva === 'number') ? inv[key].iva : defaultIva;
+                    const newPrice = +(newCost * Math.max(0, 1 + u / 100) * (1 + v / 100)).toFixed(2);
+                    inv[key].precioFinalUSD = newPrice;
+
+                    if (Math.abs(prevCost - newCost) > 0.001) {
+                        logPriceChange({
+                            sku: inv[key].id || item.id,
+                            name: inv[key].name || item.nombre || item.id,
+                            costoAnterior: prevCost,
+                            costoNuevo: newCost,
+                            precioAnterior: oldPrice,
+                            precioNuevo: newPrice,
+                            utilidadAnterior: u,
+                            utilidadNueva: u,
+                            usuario: (typeof NovaUsers !== 'undefined' && NovaUsers.getCurrentUser) ? NovaUsers.getCurrentUser().name : 'Almacén',
+                            motivo: `Compra ${record.id} (${record.proveedorNombre || 'Proveedor'})`
+                        });
+                    }
                 }
                 inv[key].ultimaCargaFecha = now.toISOString();
                 inv[key].ultimaCargaFechaStr = fechaHoraStr;
@@ -1396,18 +1524,32 @@ const NovaDB = (function () {
         }
     }
 
+    function isSalePendingCredit(sale) {
+        if (!sale || sale.anulada || sale.tipoDocumento === 'presupuesto') return false;
+        const mp = Array.isArray(sale.metodosPago) ? sale.metodosPago : [];
+        const hasCreditMethod = sale.esCredito || mp.some(m => m && /cr[eé]dito/i.test(String(m.metodo || '')));
+        if (!hasCreditMethod) return false;
+        const isPaid = sale.pagadoCredito === true || sale.estadoPago === 'pagado' || mp.some(m => m && m.pagadoCredito === true);
+        return !isPaid;
+    }
+
     // ==========================================
     // 8. COPIAS DE SEGURIDAD (BACKUP / RESTORE)
     // ==========================================
     function exportFullBackupJSON() {
         const backup = {
-            version: "1.0",
+            version: "1.1",
             exportDate: new Date().toISOString(),
             settings: getSettings(),
             inventory: getInventory(),
             sales: getSales(),
             sale_voids: getVoidSales(),
             product_exchanges: getProductExchanges(),
+            price_change_log: getPriceChangeLogs(),
+            security_audit_logs: getSecurityLogs(),
+            held_sales: getHeldSales(),
+            deleted_products: _read('deleted_products', []),
+            custom_categories: _read('custom_categories', []),
             cash_shifts: getCashShifts(),
             expenses: getExpenses(),
             customers: getCustomers(),
@@ -1425,10 +1567,18 @@ const NovaDB = (function () {
                 throw new Error("El archivo no tiene una estructura de copia de seguridad válida de NOVA ERP.");
             }
             if (data.settings) _write('settings', data.settings);
-            if (data.inventory) _write('inventory', data.inventory);
+            if (data.inventory) {
+                _write('inventory', data.inventory);
+                _purgeNonStandardSkus();
+            }
             if (data.sales) _write('sales', data.sales);
             if (data.sale_voids) _write('sale_voids', data.sale_voids);
             if (data.product_exchanges) _write('product_exchanges', data.product_exchanges);
+            if (data.price_change_log) _write('price_change_log', data.price_change_log);
+            if (data.security_audit_logs) _write('security_audit_logs', data.security_audit_logs);
+            if (data.held_sales) _write('held_sales', data.held_sales);
+            if (data.deleted_products) _write('deleted_products', data.deleted_products);
+            if (data.custom_categories) _write('custom_categories', data.custom_categories);
             if (data.cash_shifts) _write('cash_shifts', data.cash_shifts);
             if (data.expenses) _write('expenses', data.expenses);
             if (data.customers) _write('customers', data.customers);
@@ -1466,7 +1616,9 @@ const NovaDB = (function () {
 
         try {
             localStorage.removeItem('nova_supabase_offline_queue');
-        } catch (e) {}
+        } catch (e) {
+            console.warn('[NovaDB] No se pudo limpiar cola offline:', e);
+        }
 
         // IMPORTANTE: El inventario ('inventory') y los eliminados ('deleted_products')
         // se mantienen completamente protegidos e intactos.
@@ -1475,6 +1627,7 @@ const NovaDB = (function () {
 
     return {
         init,
+        isValidSku,
         purgeTestData,
         getSettings,
         updateSettings,
@@ -1490,6 +1643,7 @@ const NovaDB = (function () {
         registerSale,
         voidSale,
         markSaleCreditPaid,
+        isSalePendingCredit,
         registerProductExchange,
         getVoidSales,
         getProductExchanges,

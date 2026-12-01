@@ -1192,12 +1192,76 @@ const NovaReports = (function () {
         return { startTimestamp: start.getTime(), endTimestamp: now.getTime() };
     }
 
-    function _getFilteredSales(rangeKey, includeAnuladas = false) {
+    function _escAttr(v) {
+        return String(v == null ? '' : v)
+            .replace(/&/g, '&amp;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;');
+    }
+
+    function _safeParseDateTs(str) {
+        if (!str) return 0;
+        const m = String(str).trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+        if (m) {
+            return new Date(parseInt(m[3], 10), parseInt(m[2], 10) - 1, parseInt(m[1], 10)).getTime() || 0;
+        }
+        const d = new Date(str);
+        return isNaN(d.getTime()) ? 0 : d.getTime();
+    }
+
+    function _extractMethodAmount(entry, field = 'totalUSD') {
+        if (entry && typeof entry === 'object') {
+            return parseFloat(entry[field]) || 0;
+        }
+        return parseFloat(entry) || 0;
+    }
+
+    function _computeSaleIvaTotals(s, fallbackTasa) {
+        const saleTasa = s.tasaBCV || fallbackTasa || 914.02;
+        const totalBs = parseFloat(s.totalBs) || ((parseFloat(s.totalUSD) || 0) * saleTasa);
+        const totalUSD = parseFloat(s.totalUSD) || (saleTasa > 0 ? totalBs / saleTasa : 0);
+        const items = Array.isArray(s.items) ? s.items : [];
+        if (items.length === 0) {
+            const baseBs = totalBs / 1.16;
+            const baseUSD = totalUSD / 1.16;
+            return { totalUSD, totalBs, baseUSD, baseBs, ivaUSD: totalUSD - baseUSD, ivaBs: totalBs - baseBs, exentoBs: 0 };
+        }
+        let rawBase = 0, rawIva = 0, rawExento = 0;
+        items.forEach(it => {
+            const qty = parseInt(it.quantity) || 1;
+            const lineUSD = (typeof it.subtotalUSD === 'number') ? it.subtotalUSD : ((parseFloat(it.priceUSD) || 0) * qty);
+            const ivaPct = (typeof it.iva === 'number' && !isNaN(it.iva)) ? it.iva : 16;
+            if (ivaPct <= 0) rawExento += lineUSD;
+            else {
+                const lineBase = lineUSD / (1 + ivaPct / 100);
+                rawBase += lineBase;
+                rawIva += (lineUSD - lineBase);
+            }
+        });
+        const rawSum = rawBase + rawIva + rawExento;
+        if (rawSum <= 0) {
+            const baseBs = totalBs / 1.16;
+            const baseUSD = totalUSD / 1.16;
+            return { totalUSD, totalBs, baseUSD, baseBs, ivaUSD: totalUSD - baseUSD, ivaBs: totalBs - baseBs, exentoBs: 0 };
+        }
+        const scale = totalUSD / rawSum;
+        const baseUSD = rawBase * scale;
+        const ivaUSD = rawIva * scale;
+        const baseBs = (rawBase / rawSum) * totalBs;
+        const ivaBs = (rawIva / rawSum) * totalBs;
+        const exentoBs = (rawExento / rawSum) * totalBs;
+        return { totalUSD, totalBs, baseUSD, baseBs, ivaUSD, ivaBs, exentoBs };
+    }
+
+    function _getFilteredSales(rangeKey, includeAnuladas = false, includePresupuestos = false) {
         const rawSales = (typeof NovaDB !== 'undefined' && NovaDB.getSales) ? NovaDB.getSales() : [];
         const { startTimestamp } = _getDateRangeLimit(rangeKey);
         return rawSales.filter(s => {
             const timeMatch = (s.timestamp || 0) >= startTimestamp || !s.timestamp;
             if (!timeMatch) return false;
+            if (!includePresupuestos && s.tipoDocumento === 'presupuesto') return false;
             if (!includeAnuladas && s.anulada) return false;
             return true;
         });
@@ -1247,13 +1311,13 @@ const NovaReports = (function () {
                 ];
             }
 
-            const totalBs = s.totalBs || (s.totalUSD ? s.totalUSD * (s.tasaBCV || tasa) : 0);
-            const totalUSD = s.totalUSD || (totalBs / (s.tasaBCV || tasa));
-
-            const baseBs = totalBs / 1.16;
-            const ivaBs = totalBs - baseBs;
-            const baseUSD = totalUSD / 1.16;
-            const ivaUSD = totalUSD - baseUSD;
+            const ivaCalc = _computeSaleIvaTotals(s, tasa);
+            const totalBs = ivaCalc.totalBs;
+            const totalUSD = ivaCalc.totalUSD;
+            const baseBs = ivaCalc.baseBs;
+            const ivaBs = ivaCalc.ivaBs;
+            const baseUSD = ivaCalc.baseUSD;
+            const ivaUSD = ivaCalc.ivaUSD;
 
             totalBaseUSD += baseUSD;
             totalBaseBs += baseBs;
@@ -1309,13 +1373,13 @@ const NovaReports = (function () {
 
         const rows = purchases.map((p, idx) => {
             const num = (idx + 1).toString().padStart(3, '0');
-            const fecha = p.fecha || new Date(p.timestamp || Date.now()).toLocaleDateString('es-VE');
-            const fac = p.numeroFactura || `FC-PRV-${idx + 101}`;
-            const provName = p.proveedorNombre || "Distribuidora Internacional Steinmann C.A.";
-            const provRif = p.proveedorRif || "J-31002299";
+            const fecha = p.fechaStr || p.fecha || new Date(p.timestamp || Date.now()).toLocaleDateString('es-VE');
+            const fac = p.facturaNumero || p.numeroFactura || p.id || `FC-PRV-${idx + 101}`;
+            const provName = p.proveedorNombre || "Proveedor Distribuidor";
+            const provRif = p.proveedorRif || "J-00000000";
 
-            const totalUSD = p.totalUSD || 150;
-            const totalBs = p.totalBs || (totalUSD * tasa);
+            const totalUSD = parseFloat(p.totalUSD) || 0;
+            const totalBs = parseFloat(p.totalBs) || (totalUSD * tasa);
             const baseBs = totalBs / 1.16;
             const ivaBs = totalBs - baseBs;
 
@@ -1382,11 +1446,11 @@ const NovaReports = (function () {
                 totalRetenidoBs += retBs;
                 rows.push([
                     { val: idxCount.toString().padStart(3, '0'), align: 'center' },
-                    { val: p.fecha || new Date(p.timestamp || Date.now()).toLocaleDateString('es-VE'), align: 'center' },
+                    { val: p.fechaStr || p.fecha || new Date(p.timestamp || Date.now()).toLocaleDateString('es-VE'), align: 'center' },
                     { val: p.comprobanteRetencion || `RET-${new Date().getFullYear()}-${(idx + 1).toString().padStart(4, '0')}`, align: 'center', bold: true },
                     { val: p.proveedorNombre || 'Proveedor', align: 'left' },
                     { val: p.proveedorRif || 'J-00000000', align: 'center' },
-                    { val: p.numeroFactura || '-', align: 'center' },
+                    { val: p.facturaNumero || p.numeroFactura || '-', align: 'center' },
                     { val: `Bs. ${baseBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, align: 'right' },
                     { val: `Bs. ${ivaBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, align: 'right' },
                     { val: `${pctRet}%`, align: 'center' },
@@ -1465,9 +1529,9 @@ const NovaReports = (function () {
             const zNum = `Z-${(100 + idx)}`;
             const cajero = s.usuario || "Caja Principal";
             const est = s.estacion || "Mostrador";
-            const fecha = s.fechaApertura || new Date().toLocaleDateString('es-VE');
-            const totalUSD = s.totalesPorMetodo ? Object.values(s.totalesPorMetodo).reduce((a, b) => a + (parseFloat(b) || 0), 0) : 0;
-            const totalBs = totalUSD * tasa;
+            const fecha = s.fechaApertura ? new Date(s.fechaApertura).toLocaleDateString('es-VE') : new Date().toLocaleDateString('es-VE');
+            const totalUSD = s.totalesPorMetodo ? Object.values(s.totalesPorMetodo).reduce((a, b) => a + _extractMethodAmount(b, 'totalUSD'), 0) : 0;
+            const totalBs = s.totalesPorMetodo ? Object.values(s.totalesPorMetodo).reduce((a, b) => a + (_extractMethodAmount(b, 'totalBs') || (_extractMethodAmount(b, 'totalUSD') * tasa)), 0) : (totalUSD * tasa);
 
             totalAcumUSD += totalUSD;
             totalAcumBs += totalBs;
@@ -1536,8 +1600,8 @@ const NovaReports = (function () {
                         shBrutoBs += b;
                     });
                 } else if (sh.totalesPorMetodo) {
-                    shBrutoUSD = Object.values(sh.totalesPorMetodo).reduce((a, b) => a + (parseFloat(b) || 0), 0);
-                    shBrutoBs = shBrutoUSD * tasa;
+                    shBrutoUSD = Object.values(sh.totalesPorMetodo).reduce((a, b) => a + _extractMethodAmount(b, 'totalUSD'), 0);
+                    shBrutoBs = Object.values(sh.totalesPorMetodo).reduce((a, b) => a + (_extractMethodAmount(b, 'totalBs') || (_extractMethodAmount(b, 'totalUSD') * tasa)), 0);
                 }
 
                 const shBaseBs = shBrutoBs / 1.16;
@@ -1657,12 +1721,13 @@ const NovaReports = (function () {
 
         let efUsd = 0, efBs = 0, ptBs = 0, pmBs = 0, bioBs = 0, zlUsd = 0;
         if (targetShift && targetShift.totalesPorMetodo) {
-            efUsd = parseFloat(targetShift.totalesPorMetodo["Dólares Efectivo"] || targetShift.totalesPorMetodo["Efectivo USD"] || 0);
-            efBs = parseFloat(targetShift.totalesPorMetodo["Bolívares Efectivo"] || targetShift.totalesPorMetodo["Efectivo Bs"] || 0);
-            ptBs = parseFloat(targetShift.totalesPorMetodo["Punto de Venta"] || targetShift.totalesPorMetodo["Punto de Venta (Tarjeta de Débito)"] || 0);
-            pmBs = parseFloat(targetShift.totalesPorMetodo["Pago Móvil"] || targetShift.totalesPorMetodo["Pago Móvil (Bolívares)"] || 0);
-            bioBs = parseFloat(targetShift.totalesPorMetodo["Biopago"] || targetShift.totalesPorMetodo["Biopago (Banco de Venezuela / Patria)"] || 0);
-            zlUsd = parseFloat(targetShift.totalesPorMetodo["Zelle"] || targetShift.totalesPorMetodo["Zelle ($) - Descuento Divisas"] || targetShift.totalesPorMetodo["Binance"] || targetShift.totalesPorMetodo["Banesco Panamá"] || 0);
+            const tm = targetShift.totalesPorMetodo;
+            efUsd = _extractMethodAmount(tm["Dólares Efectivo"] || tm["Efectivo USD"] || 0, 'totalUSD');
+            efBs = _extractMethodAmount(tm["Bolívares Efectivo"] || tm["Efectivo Bs"] || 0, 'totalBs');
+            ptBs = _extractMethodAmount(tm["Punto de Venta"] || tm["Punto de Venta (Tarjeta de Débito)"] || 0, 'totalBs');
+            pmBs = _extractMethodAmount(tm["Pago Móvil"] || tm["Pago Móvil (Bolívares)"] || 0, 'totalBs');
+            bioBs = _extractMethodAmount(tm["Biopago"] || tm["Biopago (Banco de Venezuela / Patria)"] || 0, 'totalBs');
+            zlUsd = _extractMethodAmount(tm["Zelle"] || tm["Zelle ($) - Descuento Divisas"] || tm["Binance"] || tm["Banesco Panamá"] || 0, 'totalUSD');
         } else if (targetShift && Array.isArray(targetShift.ventasIds)) {
             const allSales = (typeof NovaDB !== 'undefined' && NovaDB.getSales) ? NovaDB.getSales() : [];
             const sales = allSales.filter(s => targetShift.ventasIds.includes(s.id) && !s.anulada && s.tipoDocumento !== 'presupuesto');
@@ -1969,34 +2034,38 @@ const NovaReports = (function () {
 
         // Obtener término de búsqueda del cliente
         const query = (customClientQuery !== undefined ? customClientQuery : activeClientReportFilter).trim().toLowerCase();
+        const normQ = query.replace(/[\s-]/g, '');
 
         // Filtrar ventas por el cliente si se especificó búsqueda
-        let filteredSales = sales;
+        let filteredSales = sales.filter(s => !s.anulada && s.tipoDocumento !== 'presupuesto');
         let matchedCustomer = null;
 
         if (query) {
-            filteredSales = sales.filter(s => {
+            filteredSales = filteredSales.filter(s => {
                 const c = s.cliente || {};
                 const name = (c.nombre || '').toLowerCase();
-                const rif = (c.rif || '').toLowerCase();
+                const rif = (c.rif || '').toLowerCase().replace(/[\s-]/g, '');
+                const tel = (c.telefono || '').toLowerCase().replace(/[\s-]/g, '');
                 const id = (c.id || '').toLowerCase();
-                return name.includes(query) || rif.includes(query) || id.includes(query);
+                return name.includes(query) || rif.includes(normQ) || tel.includes(normQ) || id.includes(query);
             });
 
             matchedCustomer = allCustomers.find(c => {
                 const name = (c.nombre || '').toLowerCase();
-                const rif = (c.rif || '').toLowerCase();
+                const rif = (c.rif || '').toLowerCase().replace(/[\s-]/g, '');
+                const tel = (c.telefono || '').toLowerCase().replace(/[\s-]/g, '');
                 const id = (c.id || '').toLowerCase();
-                return name.includes(query) || rif.includes(query) || id.includes(query);
+                return name.includes(query) || rif.includes(normQ) || tel.includes(normQ) || id.includes(query);
             });
         }
 
-        const clientNameHeader = matchedCustomer ? `${matchedCustomer.nombre} (${matchedCustomer.rif})` : (query ? `Filtro: "${query.toUpperCase()}"` : 'Todos los Clientes');
+        const clientNameHeader = matchedCustomer ? `${_escAttr(matchedCustomer.nombre)} (${_escAttr(matchedCustomer.rif)})` : (query ? `Filtro: "${_escAttr(query.toUpperCase())}"` : 'Todos los Clientes');
 
         // Construir opciones para el selector desplegable
         const custOptionsHtml = allCustomers.map(c => {
-            const isSel = (query && (c.id.toLowerCase() === query || c.rif.toLowerCase() === query || c.nombre.toLowerCase().includes(query)));
-            return `<option value="${c.rif}" ${isSel ? 'selected' : ''}>${c.nombre} (${c.rif})</option>`;
+            const cRifNorm = (c.rif || '').toLowerCase().replace(/[\s-]/g, '');
+            const isSel = (query && (c.id.toLowerCase() === query || cRifNorm === normQ || (c.nombre || '').toLowerCase().includes(query)));
+            return `<option value="${_escAttr(c.rif)}" ${isSel ? 'selected' : ''}>${_escAttr(c.nombre)} (${_escAttr(c.rif)})</option>`;
         }).join('');
 
         // Control interactivo de búsqueda
@@ -2005,7 +2074,7 @@ const NovaReports = (function () {
                 <div style="display:flex; align-items:center; gap:8px; flex:1; min-width:260px;">
                     <span style="font-size:12px; font-weight:800; color:#003366; white-space:nowrap;">Filtrar por Cliente:</span>
                     <div style="position:relative; flex:1;">
-                        <input type="text" id="reportClientSearchInput" value="${activeClientReportFilter}" placeholder="Escribe Cédula, RIF o Nombre del cliente..." style="width:100%; padding:7px 10px 7px 32px; font-size:12px; font-weight:600; border:1px solid #cbd5e1; border-radius:6px; outline:none;" oninput="NovaReports.filterClientPurchases(this.value)">
+                        <input type="text" id="reportClientSearchInput" value="${_escAttr(activeClientReportFilter)}" placeholder="Escribe Cédula, RIF o Nombre del cliente..." style="width:100%; padding:7px 10px 7px 32px; font-size:12px; font-weight:600; border:1px solid #cbd5e1; border-radius:6px; outline:none;" oninput="NovaReports.filterClientPurchases(this.value)">
                         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" style="position:absolute; left:10px; top:50%; transform:translateY(-50%); color:#64748b;"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
                     </div>
                 </div>
@@ -2155,8 +2224,8 @@ const NovaReports = (function () {
 
                 if (!itemsMap.has(pId)) {
                     let stockActual = 0;
-                    if (inv[pId] !== undefined) {
-                        stockActual = parseInt(inv[pId]) || 0;
+                    if (inv[pId] && typeof inv[pId].stock === 'number') {
+                        stockActual = parseInt(inv[pId].stock) || 0;
                     } else if (masterP && masterP.stock !== undefined) {
                         stockActual = parseInt(masterP.stock) || 0;
                     }
@@ -2281,7 +2350,7 @@ const NovaReports = (function () {
 
                 <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
                     <div style="position:relative; flex:1; min-width:240px;">
-                        <input type="text" id="reportTopProductsSearchInput" value="${activeTopProductsSearch}" placeholder="Buscar repuesto por código o nombre en el ranking..." style="width:100%; padding:7px 10px 7px 32px; font-size:12px; font-weight:600; border:1px solid #cbd5e1; border-radius:6px; outline:none;" oninput="NovaReports.filterTopProducts(this.value)">
+                        <input type="text" id="reportTopProductsSearchInput" value="${_escAttr(activeTopProductsSearch)}" placeholder="Buscar repuesto por código o nombre en el ranking..." style="width:100%; padding:7px 10px 7px 32px; font-size:12px; font-weight:600; border:1px solid #cbd5e1; border-radius:6px; outline:none;" oninput="NovaReports.filterTopProducts(this.value)">
                         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" style="position:absolute; left:10px; top:50%; transform:translateY(-50%); color:#64748b;"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
                     </div>
                     ${activeTopProductsSearch ? `<button type="button" class="btn-quick-export" onclick="NovaReports.filterTopProducts('')" style="padding:6px 12px; font-size:11.5px;">Limpiar Búsqueda</button>` : ''}
@@ -2421,7 +2490,7 @@ const NovaReports = (function () {
         const settings = (typeof NovaDB !== 'undefined' && NovaDB.getSettings) ? NovaDB.getSettings() : { tasaBCV: 914.02 };
         const tasa = settings.tasaBCV || 914.02;
 
-        const allKeys = Object.keys(inv);
+        const allKeys = Object.keys(inv).filter(k => inv[k] && !inv[k].inhabilitado && inv[k].activo !== false);
         const catCounts = {};
         allKeys.forEach(k => {
             const c = (inv[k] && inv[k].category) ? inv[k].category : 'General';
@@ -2505,7 +2574,8 @@ const NovaReports = (function () {
             const isRegularPurchase = r.includes('entrada por compra') || r.startsWith('compra ');
             const isNewProd = r.includes('alta de nuevo producto');
             const isVoid = r.includes('anulación');
-            return !isRegularSale && !isRegularPurchase && !isNewProd && !isVoid;
+            const isDirectZero = r.includes('ajuste directo a 0') || l.tipo === 'ajuste_cero';
+            return !isRegularSale && !isRegularPurchase && !isNewProd && !isVoid && !isDirectZero;
         });
 
         let totalPerdidaUSD = 0;
@@ -2525,7 +2595,7 @@ const NovaReports = (function () {
                 { val: `$${costUnit.toFixed(2)}`, align: 'right' },
                 { val: `$${impactUSD.toFixed(2)}`, align: 'right', bold: true },
                 { val: l.reason || 'Ajuste de almacén', align: 'left' },
-                { val: l.responsable || 'Responsable de Almacén', align: 'left' }
+                { val: l.user || l.responsable || 'Responsable de Almacén', align: 'left' }
             ];
         });
 
@@ -2560,7 +2630,7 @@ const NovaReports = (function () {
     function generateConteoFisicoReport(rangeKey) {
         const inv = (typeof NovaDB !== 'undefined' && NovaDB.getInventory) ? NovaDB.getInventory() : {};
         const logs = (typeof NovaDB !== 'undefined' && NovaDB.getStockLogs) ? NovaDB.getStockLogs() : [];
-        const allKeys = Object.keys(inv);
+        const allKeys = Object.keys(inv).filter(k => inv[k] && !inv[k].inhabilitado && inv[k].activo !== false);
 
         const diffBySku = {};
         logs.forEach(l => {
@@ -2638,14 +2708,15 @@ const NovaReports = (function () {
         let totalServiceUSD = 0;
 
         held.forEach((h, idx) => {
-            const svcItems = (h.items || []).filter(isServiceItem);
+            const cartItems = Array.isArray(h.cart) ? h.cart : (Array.isArray(h.items) ? h.items : []);
+            const svcItems = cartItems.filter(isServiceItem);
             if (svcItems.length > 0) {
                 openCount++;
                 const amt = svcItems.reduce((acc, it) => acc + ((parseFloat(it.priceUSD || it.price) || 0) * (parseInt(it.quantity) || 1)), 0);
                 rows.push([
                     { val: h.id || `ORD-ESP-${idx + 1}`, align: 'center', bold: true },
                     { val: h.fechaStr || new Date(h.timestamp || Date.now()).toLocaleDateString('es-VE'), align: 'center' },
-                    { val: (h.cliente && h.cliente.nombre) ? h.cliente.nombre : 'Cliente Mostrador', align: 'left' },
+                    { val: (h.customer && h.customer.nombre) ? h.customer.nombre : ((h.cliente && h.cliente.nombre) ? h.cliente.nombre : 'Cliente Mostrador'), align: 'left' },
                     { val: svcItems.map(i => i.name).join(', '), align: 'left' },
                     { val: h.vendedor || 'Técnico de Turno', align: 'left' },
                     { val: `$${amt.toFixed(2)}`, align: 'right', bold: true },
@@ -2863,6 +2934,7 @@ const NovaReports = (function () {
         // 1. Inventario valorado
         let totalInvUSD = 0;
         Object.values(inv).forEach(it => {
+            if (!it || it.inhabilitado || it.activo === false) return;
             const stock = parseFloat(it.stock) || 0;
             const cost = parseFloat(it.costoCompra) || 0;
             if (stock > 0 && cost > 0) totalInvUSD += (stock * cost);
@@ -3343,7 +3415,7 @@ const NovaReports = (function () {
         // 1. Anulaciones de documentos
         const voidLogs = (typeof NovaDB !== 'undefined' && NovaDB.getVoidSales) ? NovaDB.getVoidSales() : [];
         voidLogs.forEach(v => {
-            const ts = v.timestamp || (v.fechaStr ? new Date(v.fechaStr).getTime() : 0);
+            const ts = v.timestamp || _safeParseDateTs(v.fechaStr);
             if (!startTimestamp || ts >= startTimestamp || !v.timestamp) {
                 events.push({
                     timestamp: ts,
@@ -3361,7 +3433,7 @@ const NovaReports = (function () {
         // 2. Cambios de mercancía
         const exchanges = (typeof NovaDB !== 'undefined' && NovaDB.getProductExchanges) ? NovaDB.getProductExchanges() : [];
         exchanges.forEach(ex => {
-            const ts = ex.timestamp || (ex.fechaStr ? new Date(ex.fechaStr).getTime() : 0);
+            const ts = ex.timestamp || _safeParseDateTs(ex.fechaStr);
             if (!startTimestamp || ts >= startTimestamp || !ex.timestamp) {
                 const retName = (ex.returnedItem && ex.returnedItem.name) ? ex.returnedItem.name : 'Repuesto devuelto';
                 const newName = (ex.newItem && ex.newItem.name) ? ex.newItem.name : 'Repuesto entregado';
@@ -3381,7 +3453,7 @@ const NovaReports = (function () {
         // 3. Modificaciones de precios y costos
         const priceLogs = (typeof NovaDB !== 'undefined' && NovaDB.getPriceChangeLogs) ? NovaDB.getPriceChangeLogs() : [];
         priceLogs.forEach(pr => {
-            const ts = pr.timestamp || (pr.fechaStr ? new Date(pr.fechaStr).getTime() : 0);
+            const ts = pr.timestamp || _safeParseDateTs(pr.fechaStr);
             if (!startTimestamp || ts >= startTimestamp || !pr.timestamp) {
                 events.push({
                     timestamp: ts,
@@ -3399,17 +3471,20 @@ const NovaReports = (function () {
         // 4. Cierres de turno de caja
         const shifts = (typeof NovaDB !== 'undefined' && NovaDB.getCashShifts) ? NovaDB.getCashShifts() : [];
         shifts.forEach(sh => {
-            const ts = sh.timestampCierre || sh.timestampApertura || (sh.fecha ? new Date(sh.fecha).getTime() : 0);
+            const ts = sh.fechaCierre ? new Date(sh.fechaCierre).getTime() : (sh.timestampCierre || sh.timestampApertura || _safeParseDateTs(sh.fecha || sh.fechaApertura));
             if (!startTimestamp || ts >= startTimestamp || !ts) {
-                if (sh.cerrado) {
+                const isClosed = (sh.estado === 'cerrada' || sh.estado === 'cerrado' || sh.cerrado);
+                if (isClosed) {
+                    const totShiftUSD = sh.totalVentasUSD || (sh.totalesPorMetodo ? Object.values(sh.totalesPorMetodo).reduce((a, b) => a + _extractMethodAmount(b, 'totalUSD'), 0) : 0);
+                    const fechaC = sh.fechaCierre ? new Date(sh.fechaCierre).toLocaleString('es-VE') : (`${sh.fechaCierreStr || sh.fecha || ''} ${sh.horaCierreStr || ''}`.trim() || 'Reciente');
                     events.push({
                         timestamp: ts,
-                        fechaHora: `${sh.fechaCierreStr || sh.fecha || ''} ${sh.horaCierreStr || ''}`.trim() || 'Reciente',
+                        fechaHora: fechaC,
                         usuario: sh.usuarioCierre || sh.cajero || 'Cajero de Turno',
                         modulo: 'Caja y Arqueo',
                         accion: '<span style="color:#0f172a; font-weight:700;">CIERRE DE TURNO</span>',
                         documento: sh.id || 'Turno',
-                        detalles: `Total Ventas: $${(sh.totalVentasUSD || 0).toFixed(2)} | Saldo Final: Bs. ${(sh.saldoFinalBs || 0).toFixed(2)}`,
+                        detalles: `Facturas: ${(sh.ventasIds || []).length} | Total Ventas: $${totShiftUSD.toFixed(2)}`,
                         esCritico: false
                     });
                 }
@@ -3542,8 +3617,8 @@ const NovaReports = (function () {
                             { val: "<span style='color:#dc2626; font-weight:800; background:#fee2e2; padding:3px 8px; border-radius:6px;'>Crítico: Bajo Costo</span>", align: 'center' }
                         ]);
                     }
-                    // Condición 2: Margen comercial inferior al 15% (regla antifraude del sistema)
-                    else if (marginPct < 15.0) {
+                    // Condición 2: Margen comercial inferior al 15% (regla antifraude, exenta en modo ventas al mayor 5%)
+                    else if (marginPct < 15.0 && !s.modoMayor) {
                         countBajoMargen++;
                         rows.push([
                             { val: s.fechaStr || 'Hoy', align: 'center' },
@@ -3611,7 +3686,6 @@ const NovaReports = (function () {
         filterValoracionCategory,
         exportReportExcel,
         exportCurrentModalExcel,
-        exportCurrentModalCSV: exportCurrentModalExcel,
         printReport,
         printCurrentModal,
         REPORT_CATALOG

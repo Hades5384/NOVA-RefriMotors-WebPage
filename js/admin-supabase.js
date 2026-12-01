@@ -16,13 +16,15 @@ const NovaSupabase = (function () {
         url: "https://krsahhdkxfeehyernwmf.supabase.co",
         key: "sb_publishable_4dLnKHj89ri1Z9qV0JE3mw_nRGLhxbE",
         autoSync: true,
-        syncIntervalSeconds: 30
+        syncIntervalSeconds: 5
     };
 
     let _client = null;
     let _syncTimer = null;
     let _isSyncing = false;
     let _isOnline = navigator.onLine;
+    let _broadcastChannel = null;
+    let _broadcastReady = false;
 
     // Claves de almacenamiento local para estado de sincronización
     const STORAGE_KEY_CONFIG = 'nova_supabase_config';
@@ -31,9 +33,11 @@ const NovaSupabase = (function () {
     function _getConfig() {
         try {
             const raw = localStorage.getItem(STORAGE_KEY_CONFIG);
-            return raw ? Object.assign({}, DEFAULT_CONFIG, JSON.parse(raw)) : DEFAULT_CONFIG;
+            const cfg = raw ? Object.assign({}, DEFAULT_CONFIG, JSON.parse(raw)) : Object.assign({}, DEFAULT_CONFIG);
+            cfg.syncIntervalSeconds = Math.min(Math.max(3, parseInt(cfg.syncIntervalSeconds) || 5), 8);
+            return cfg;
         } catch (e) {
-            return DEFAULT_CONFIG;
+            return Object.assign({}, DEFAULT_CONFIG);
         }
     }
 
@@ -161,12 +165,17 @@ const NovaSupabase = (function () {
         _pullInitialConfig();
 
         // Descargar INMEDIATAMENTE cambios de ventas, caja, inventario, etc. sin esperar
-        pullCloudUpdates().then(() => {
-            _subscribeRealtime();
-        }).catch(err => {
-            console.warn('[NovaSupabase] Error en pullCloudUpdates inicial:', err);
-            _subscribeRealtime();
-        });
+        // Primero respaldamos hacia la nube cualquier reporte/operación local que aún no exista en Supabase
+        _backfillLocalReportsToCloud()
+            .catch(err => console.warn('[NovaSupabase] Aviso en respaldo inicial de reportes:', err))
+            .finally(() => {
+                pullCloudUpdates().then(() => {
+                    _subscribeRealtime();
+                }).catch(err => {
+                    console.warn('[NovaSupabase] Error en pullCloudUpdates inicial:', err);
+                    _subscribeRealtime();
+                });
+            });
 
         // Verificación asíncrona de catálogo en segundo plano sin bloquear al usuario
         setTimeout(() => {
@@ -231,22 +240,40 @@ const NovaSupabase = (function () {
     // ==========================================
     // 2. INTERCEPTOR TRANSPARENTE DE NovaDB
     // ==========================================
+    function _buildShiftCloudRow(t) {
+        const baseArqueo = (t.arqueoFisico && typeof t.arqueoFisico === 'object') ? t.arqueoFisico : {};
+        const hasSummary = (typeof t.totalVentasUSD === 'number') || t.totalesPorMetodo || t.totalesPorBanco || t.usuario;
+        const arqueoPayload = (hasSummary || Object.keys(baseArqueo).length > 0)
+            ? Object.assign({}, baseArqueo, hasSummary ? {
+                resumenCierre: {
+                    totalVentasUSD: parseFloat(t.totalVentasUSD) || 0,
+                    totalVentasBs: parseFloat(t.totalVentasBs) || 0,
+                    totalesPorMetodo: t.totalesPorMetodo || null,
+                    totalesPorBanco: t.totalesPorBanco || null,
+                    usuario: t.usuario || 'MASTER',
+                    tasaBCV: parseFloat(t.tasaBCV) || 0
+                }
+            } : {})
+            : null;
+        return {
+            id: t.id,
+            fecha_apertura: t.fechaApertura || '',
+            fecha_cierre: t.fechaCierre || null,
+            monto_inicial_usd: t.montoInicialUSD || 0,
+            monto_inicial_bs: t.montoInicialBs || 0,
+            estado: t.estado || 'cerrada',
+            ventas_ids: t.ventasIds || [],
+            egresos_ids: t.egresosIds || [],
+            arqueo_fisico: arqueoPayload
+        };
+    }
+
     function _syncActiveShiftToCloud() {
         if (!_client || !_isOnline) return;
         try {
             const active = (typeof window.NovaDB !== 'undefined' && window.NovaDB.getActiveShift) ? window.NovaDB.getActiveShift() : null;
             if (!active) return;
-            _client.from('turnos_caja').upsert([{
-                id: active.id,
-                fecha_apertura: active.fechaApertura,
-                fecha_cierre: active.fechaCierre || null,
-                monto_inicial_usd: active.montoInicialUSD || 0,
-                monto_inicial_bs: active.montoInicialBs || 0,
-                estado: active.estado || 'abierta',
-                ventas_ids: active.ventasIds || [],
-                egresos_ids: active.egresosIds || [],
-                arqueo_fisico: active.arqueoFisico || null
-            }], { onConflict: 'id' }).then(({ error }) => {
+            _client.from('turnos_caja').upsert([_buildShiftCloudRow(active)], { onConflict: 'id' }).then(({ error }) => {
                 if (error) console.warn('[NovaSupabase] Error sincronizando turno activo:', error);
             }).catch(e => {
                 console.warn('[NovaSupabase] Error sincronizando turno activo:', e);
@@ -262,6 +289,11 @@ const NovaSupabase = (function () {
         window.NovaDB.registerSale = function (saleData) {
             const record = origRegisterSale.apply(this, arguments);
             if (record) {
+                const mp = Array.isArray(record.metodosPago) ? record.metodosPago.map(m => Object.assign({}, m)) : [];
+                if (record.modoMayor) {
+                    if (mp.length === 0) mp.push({ metodo: record.tipoDocumento === 'presupuesto' ? 'Presupuesto' : 'Contado', montoUSD: record.totalUSD || 0, montoBs: record.totalBs || 0 });
+                    mp[0].modoMayor = true;
+                }
                 _enqueue('insert', 'ventas', {
                     id: record.id,
                     timestamp: record.timestamp,
@@ -274,7 +306,7 @@ const NovaSupabase = (function () {
                     tasa_bcv: record.tasaBCV,
                     total_usd: record.totalUSD,
                     total_bs: record.totalBs,
-                    metodos_pago: record.metodosPago,
+                    metodos_pago: mp,
                     monto_pagado_usd: record.montoPagadoUSD,
                     monto_pagado_bs: record.montoPagadoBs,
                     vuelto_usd: record.vueltoUSD,
@@ -298,20 +330,6 @@ const NovaSupabase = (function () {
             return record;
         };
 
-        // Hook de Ajuste de Stock
-        const origSetStock = window.NovaDB.setStock;
-        window.NovaDB.setStock = function (productId, newQty, reason) {
-            const res = origSetStock.apply(this, arguments);
-            if (res) {
-                _enqueue('update_stock', 'productos', {
-                    id: productId,
-                    stock: parseInt(newQty) || 0,
-                    reason: reason || 'Ajuste manual de almacén'
-                });
-            }
-            return res;
-        };
-
         // Hook de Liquidación de Crédito (Cuentas por Cobrar)
         const origMarkCreditPaid = window.NovaDB.markSaleCreditPaid;
         if (origMarkCreditPaid) {
@@ -323,6 +341,7 @@ const NovaSupabase = (function () {
                     if (s) {
                         _client.from('ventas').update({ metodos_pago: s.metodosPago }).eq('id', saleId).then(({ error }) => {
                             if (error) console.warn('[NovaSupabase] Error actualizando pago crédito en nube:', error.message);
+                            else _notifyOtherPCs('ventas');
                         });
                     }
                 }
@@ -330,17 +349,62 @@ const NovaSupabase = (function () {
             };
         }
 
-        // Hook de Deducción Directa de Stock
+        // Hook de Anulación de Venta (refleja anulación en ventas y bitácora cloud)
+        const origVoidSale = window.NovaDB.voidSale;
+        if (origVoidSale) {
+            window.NovaDB.voidSale = function (saleId) {
+                const res = origVoidSale.apply(this, arguments);
+                if (res && res.success && res.sale) {
+                    const s = res.sale;
+                    const mp = Array.isArray(s.metodosPago) ? JSON.parse(JSON.stringify(s.metodosPago)) : [];
+                    if (mp.length === 0) mp.push({ metodo: 'Contado', montoUSD: s.totalUSD || 0, montoBs: s.totalBs || 0 });
+                    mp[0].anulada = true;
+                    mp[0].motivoAnulacion = s.motivoAnulacion || '';
+                    mp[0].fechaAnulacionStr = s.fechaAnulacionStr || '';
+                    mp[0].responsableAnulacion = s.responsableAnulacion || '';
+                    _enqueue('update', 'ventas', { id: s.id, metodos_pago: mp });
+                    _scheduleAuditLedgerSync();
+                }
+                return res;
+            };
+        }
+
+        // Hook de Cambio de Mercancía
+        const origRegisterExchange = window.NovaDB.registerProductExchange;
+        if (origRegisterExchange) {
+            window.NovaDB.registerProductExchange = function () {
+                const res = origRegisterExchange.apply(this, arguments);
+                if (res && res.success) {
+                    _scheduleAuditLedgerSync();
+                }
+                return res;
+            };
+        }
+
+        // Hook de Historial de Ajustes de Precio / Costo
+        const origLogPriceChange = window.NovaDB.logPriceChange;
+        if (origLogPriceChange) {
+            window.NovaDB.logPriceChange = function () {
+                const res = origLogPriceChange.apply(this, arguments);
+                if (res) _scheduleAuditLedgerSync();
+                return res;
+            };
+        }
+
+        // Hook de Deducción Directa de Stock (incluye Mermas con metadata compacta)
         const origDeductStock = window.NovaDB.deductStock;
         if (origDeductStock) {
             window.NovaDB.deductStock = function (productId, qtyToDeduct, reason) {
+                const prevStock = window.NovaDB.getStock(productId);
                 const res = origDeductStock.apply(this, arguments);
                 if (res) {
                     const newStock = window.NovaDB.getStock(productId);
+                    const delta = newStock - prevStock;
+                    const user = (typeof NovaUsers !== 'undefined' && NovaUsers.getCurrentUser) ? NovaUsers.getCurrentUser().name : 'Sistema';
                     _enqueue('update_stock', 'productos', {
                         id: productId,
                         stock: newStock,
-                        reason: reason || 'Deducción de existencias'
+                        reason: `${reason || 'Deducción de existencias'} [[SL:${prevStock},${delta},${user}]]`
                     });
                 }
                 return res;
@@ -351,14 +415,37 @@ const NovaSupabase = (function () {
         const origAddStock = window.NovaDB.addStock;
         if (origAddStock) {
             window.NovaDB.addStock = function (productId, qtyToAdd, reason, responsable) {
+                const prevStock = window.NovaDB.getStock(productId);
                 const res = origAddStock.apply(this, arguments);
                 if (res) {
                     const newStock = window.NovaDB.getStock(productId);
-                    const syncReason = responsable ? `${reason || 'Entrada de existencias'} (Resp: ${responsable})` : (reason || 'Entrada de existencias');
+                    const delta = newStock - prevStock;
+                    const user = responsable || ((typeof NovaUsers !== 'undefined' && NovaUsers.getCurrentUser) ? NovaUsers.getCurrentUser().name : 'Sistema');
+                    const baseReason = responsable ? `${reason || 'Entrada de existencias'} (Resp: ${responsable})` : (reason || 'Entrada de existencias');
                     _enqueue('update_stock', 'productos', {
                         id: productId,
                         stock: newStock,
-                        reason: syncReason
+                        reason: `${baseReason} [[SL:${prevStock},${delta},${user}]]`
+                    });
+                }
+                return res;
+            };
+        }
+
+        // Hook de Ajuste Directo de Stock (setStock)
+        const origSetStock = window.NovaDB.setStock;
+        if (origSetStock) {
+            window.NovaDB.setStock = function (productId, newQty, reason) {
+                const prevStock = window.NovaDB.getStock(productId);
+                const res = origSetStock.apply(this, arguments);
+                if (res) {
+                    const newStock = window.NovaDB.getStock(productId);
+                    const delta = newStock - prevStock;
+                    const user = (typeof NovaUsers !== 'undefined' && NovaUsers.getCurrentUser) ? NovaUsers.getCurrentUser().name : 'Sistema';
+                    _enqueue('update_stock', 'productos', {
+                        id: productId,
+                        stock: newStock,
+                        reason: `${reason || 'Ajuste manual de almacén'} [[SL:${prevStock},${delta},${user}]]`
                     });
                 }
                 return res;
@@ -425,7 +512,7 @@ const NovaSupabase = (function () {
                     vendedor: record.vendedor || record.estacion,
                     cliente: record.customer || {},
                     items: record.cart || [],
-                    tipo_precio: record.tipoPrecio || 'publico',
+                    tipo_precio: record.modoMayor ? 'mayor' : (record.tipoPrecio || 'publico'),
                     total_usd: record.totalUSD || 0,
                     total_bs: record.totalBs || 0,
                     estado: 'pendiente'
@@ -499,14 +586,17 @@ const NovaSupabase = (function () {
                     notas: _packPurchaseNotas(record)
                 });
 
-                // Sincronizar nuevo stock de ítems comprados
+                // Sincronizar nuevo stock y precio actualizado de ítems comprados
                 if (Array.isArray(record.items)) {
+                    const inv = window.NovaDB.getInventory ? window.NovaDB.getInventory() : {};
                     record.items.forEach(it => {
                         const newStock = window.NovaDB.getStock(it.id);
+                        const invItem = inv[it.id] || {};
                         _enqueue('update_stock', 'productos', {
                             id: it.id,
                             stock: newStock,
                             costo_compra: it.costoCompra || 0,
+                            precio_novacliente: typeof invItem.precioFinalUSD === 'number' ? +invItem.precioFinalUSD.toFixed(2) : undefined,
                             reason: `Compra ${record.id}`
                         });
                     });
@@ -526,6 +616,7 @@ const NovaSupabase = (function () {
                     if (p) {
                         _client.from('compras').update({ notas: _packPurchaseNotas(p) }).eq('id', purchaseId).then(({ error }) => {
                             if (error) console.warn('[NovaSupabase] Error actualizando pago a proveedor en nube:', error.message);
+                            else _notifyOtherPCs('compras');
                         });
                     }
                 }
@@ -538,54 +629,49 @@ const NovaSupabase = (function () {
         window.NovaDB.closeActiveShift = function (reconciliation) {
             const closedShift = origCloseShift.apply(this, arguments);
             if (closedShift) {
-                _enqueue('upsert', 'turnos_caja', {
-                    id: closedShift.id,
-                    fecha_apertura: closedShift.fechaApertura,
-                    fecha_cierre: closedShift.fechaCierre,
-                    monto_inicial_usd: closedShift.montoInicialUSD,
-                    monto_inicial_bs: closedShift.montoInicialBs,
-                    estado: closedShift.estado,
-                    ventas_ids: closedShift.ventasIds,
-                    egresos_ids: closedShift.egresosIds,
-                    arqueo_fisico: closedShift.arqueoFisico
-                });
+                _enqueue('upsert', 'turnos_caja', _buildShiftCloudRow(closedShift));
                 _syncActiveShiftToCloud();
             }
             return closedShift;
         };
+
+        function _buildProductCloudRow(item) {
+            const isDisabled = !!(item.inhabilitado || item.activo === false);
+            const util = isDisabled ? 0 : (typeof item.porcentajeUtilidad === 'number' ? item.porcentajeUtilidad : 30);
+            const ivaVal = typeof item.iva === 'number' ? item.iva : 16;
+            const cost = isDisabled ? 0 : (parseFloat(item.costoCompra) || 0);
+            const finalPrice = isDisabled ? 0 : (
+                typeof item.precioFinalUSD === 'number'
+                    ? item.precioFinalUSD
+                    : +(cost * (1 + util / 100) * (1 + ivaVal / 100)).toFixed(2)
+            );
+            return {
+                id: item.id,
+                nombre: isDisabled ? '' : item.name,
+                categoria: item.category || 'General',
+                descripcion: isDisabled ? null : (item.descripcionDetallada || item.description || null),
+                costo_compra: cost,
+                precio_novacliente: +finalPrice.toFixed(2),
+                specs: {
+                    porcentaje_utilidad: util,
+                    iva: ivaVal,
+                    oferta: isDisabled ? null : (item.oferta || null),
+                    inhabilitado: isDisabled
+                },
+                stock: isDisabled ? 0 : (parseInt(item.stock) || 0),
+                stock_minimo: parseInt(item.stockMinimo) || 3,
+                ubicacion: item.ubicacion || 'Almacén Central',
+                activo: !isDisabled,
+                updated_at: new Date().toISOString()
+            };
+        }
 
         // Hook de Alta de Nuevo Producto en Inventario
         const origAddNewProduct = window.NovaDB.addNewProduct;
         if (origAddNewProduct) {
             window.NovaDB.addNewProduct = function (prodData) {
                 const res = origAddNewProduct.apply(this, arguments);
-                if (res) {
-                    const util = typeof res.porcentajeUtilidad === 'number' ? res.porcentajeUtilidad : 30;
-                    const ivaVal = typeof res.iva === 'number' ? res.iva : 16;
-                    const cost = parseFloat(res.costoCompra) || 0;
-                    const finalPrice = typeof res.precioFinalUSD === 'number'
-                        ? res.precioFinalUSD
-                        : +(cost * (1 + util / 100) * (1 + ivaVal / 100)).toFixed(2);
-
-                    _enqueue('upsert', 'productos', {
-                        id: res.id,
-                        nombre: res.name,
-                        categoria: res.category || 'General',
-                        descripcion: res.descripcionDetallada || res.description || null,
-                        costo_compra: cost,
-                        precio_novacliente: +finalPrice.toFixed(2),
-                        specs: {
-                            porcentaje_utilidad: util,
-                            iva: ivaVal,
-                            oferta: res.oferta || null
-                        },
-                        stock: parseInt(res.stock) || 0,
-                        stock_minimo: parseInt(res.stockMinimo) || 3,
-                        ubicacion: res.ubicacion || 'Almacén Central',
-                        activo: true,
-                        updated_at: new Date().toISOString()
-                    });
-                }
+                if (res) _enqueue('upsert', 'productos', _buildProductCloudRow(res));
                 return res;
             };
         }
@@ -598,33 +684,7 @@ const NovaSupabase = (function () {
                 if (res) {
                     const inv = window.NovaDB.getInventory();
                     const item = inv[productId];
-                    if (item) {
-                        const util = typeof item.porcentajeUtilidad === 'number' ? item.porcentajeUtilidad : 30;
-                        const ivaVal = typeof item.iva === 'number' ? item.iva : 16;
-                        const cost = parseFloat(item.costoCompra) || 0;
-                        const finalPrice = typeof item.precioFinalUSD === 'number'
-                            ? item.precioFinalUSD
-                            : +(cost * (1 + util / 100) * (1 + ivaVal / 100)).toFixed(2);
-
-                        _enqueue('upsert', 'productos', {
-                            id: item.id,
-                            nombre: item.name,
-                            categoria: item.category || 'General',
-                            descripcion: item.descripcionDetallada || item.description || null,
-                            costo_compra: cost,
-                            precio_novacliente: +finalPrice.toFixed(2),
-                            specs: {
-                                porcentaje_utilidad: util,
-                                iva: ivaVal,
-                                oferta: item.oferta || null
-                            },
-                            stock: parseInt(item.stock) || 0,
-                            stock_minimo: parseInt(item.stockMinimo) || 3,
-                            ubicacion: item.ubicacion || 'Almacén Central',
-                            activo: true,
-                            updated_at: new Date().toISOString()
-                        });
-                    }
+                    if (item) _enqueue('upsert', 'productos', _buildProductCloudRow(item));
                 }
                 return res;
             };
@@ -795,6 +855,7 @@ const NovaSupabase = (function () {
                 } else if (item.action === 'update_stock') {
                     const updatePayload = { stock: item.data.stock, updated_at: new Date().toISOString() };
                     if (item.data.costo_compra) updatePayload.costo_compra = item.data.costo_compra;
+                    if (typeof item.data.precio_novacliente === 'number') updatePayload.precio_novacliente = item.data.precio_novacliente;
 
                     const { error } = await _client.from('productos').update(updatePayload).eq('id', item.data.id);
                     err = error;
@@ -867,6 +928,7 @@ const NovaSupabase = (function () {
 
         if (successCount > 0) {
             console.log(`[NovaSupabase] ${successCount} registros sincronizados con la nube.`);
+            _notifyOtherPCs('queue');
         }
 
         // Si entraron nuevos ítems a la cola durante el ciclo, procesarlos inmediatamente
@@ -885,6 +947,55 @@ const NovaSupabase = (function () {
     // ==========================================
     // 4. MIGRACIÓN Y CARGA INICIAL DE 460 PRODUCTOS
     // ==========================================
+    function _isValidErpSku(sku) {
+        const s = String(sku || '').trim();
+        if (typeof window !== 'undefined' && window.NovaDB && typeof window.NovaDB.isValidSku === 'function') {
+            return window.NovaDB.isValidSku(s);
+        }
+        return /^[A-Z]{3}-?\d{3}$/.test(s) || s === 'CAP-S75' || s === 'QMC013-RBV' || s === 'QMC006-RBV';
+    }
+
+    function _buildSeedProductRow({ id, parentId = null, p = null, v = null, localItem = null }) {
+        const isDisabled = !!(localItem && (localItem.inhabilitado || localItem.activo === false));
+        const costo = isDisabled ? 0 : (
+            (localItem && typeof localItem.costoCompra === 'number' && localItem.costoCompra > 0)
+                ? localItem.costoCompra
+                : (v ? (v.costoCompra || 0) : (p ? (p.costoCompra || 0) : 0))
+        );
+        const util = isDisabled ? 0 : ((localItem && typeof localItem.porcentajeUtilidad === 'number') ? localItem.porcentajeUtilidad : 30);
+        const ivaVal = (localItem && typeof localItem.iva === 'number') ? localItem.iva : 16;
+        const oferta = (!isDisabled && localItem && localItem.oferta && typeof localItem.oferta === 'object') ? localItem.oferta : null;
+        const precioNova = isDisabled ? 0 : (
+            (localItem && typeof localItem.precioFinalUSD === 'number')
+                ? +localItem.precioFinalUSD.toFixed(2)
+                : +(costo * (1 + util / 100) * (1 + ivaVal / 100)).toFixed(2)
+        );
+        const baseSpecs = (p && p.specs && typeof p.specs === 'object') ? p.specs : {};
+        const rowSpecs = Object.assign({}, baseSpecs, {
+            porcentaje_utilidad: util,
+            iva: ivaVal,
+            oferta,
+            inhabilitado: isDisabled
+        });
+
+        return {
+            id,
+            parent_id: parentId,
+            nombre: isDisabled ? '' : ((localItem && localItem.name) ? localItem.name : (v ? v.name : (p ? p.name : id))),
+            categoria: (localItem && localItem.category) ? localItem.category : ((p && p.category) || "General"),
+            modelo: (p && p.model) || null,
+            descripcion: isDisabled ? null : ((localItem && (localItem.descripcionDetallada || localItem.description)) || (p && p.desc) || null),
+            costo_compra: costo,
+            precio_novacliente: precioNova,
+            imagenes: (p && p.images) ? p.images : ['assets/products/default.png'],
+            specs: rowSpecs,
+            stock: isDisabled ? 0 : (localItem ? (parseInt(localItem.stock) || 0) : (v ? 12 : 15)),
+            stock_minimo: localItem ? (parseInt(localItem.stockMinimo) || 3) : (v ? 3 : 4),
+            ubicacion: (localItem && localItem.ubicacion) || "Almacén Central",
+            activo: !isDisabled
+        };
+    }
+
     async function checkAndSeedCatalog(force = false) {
         if (!_client || !_isOnline) return;
 
@@ -894,13 +1005,14 @@ const NovaSupabase = (function () {
                 if (error) return;
 
                 if (count && count > 0) {
-                    // Verificar si quedó una carga parcial incompleta (ej: interrumpida antes de terminar todos los SKUs)
                     const prods = (typeof products !== 'undefined' && Array.isArray(products)) ? products : [];
                     const catalogIds = new Map();
                     prods.forEach(p => {
                         if (p.variants && Array.isArray(p.variants) && p.variants.length > 0) {
-                            p.variants.forEach(v => catalogIds.set(v.id, { p, v }));
-                        } else {
+                            p.variants.forEach(v => {
+                                if (_isValidErpSku(v.id)) catalogIds.set(v.id, { p, v });
+                            });
+                        } else if (_isValidErpSku(p.id)) {
                             catalogIds.set(p.id, { p, v: null });
                         }
                     });
@@ -918,31 +1030,13 @@ const NovaSupabase = (function () {
 
                             catalogIds.forEach(({ p, v }, skuId) => {
                                 if (existingSet.has(skuId) || deletedSet.has(skuId)) return;
-                                const localItem = inv[skuId];
-                                const costo = (localItem && typeof localItem.costoCompra === 'number' && localItem.costoCompra > 0)
-                                    ? localItem.costoCompra
-                                    : (v ? (v.costoCompra || 0) : (p.costoCompra || 0));
-                                const util = (localItem && typeof localItem.porcentajeUtilidad === 'number') ? localItem.porcentajeUtilidad : 30;
-                                const ivaVal = (localItem && typeof localItem.iva === 'number') ? localItem.iva : 16;
-                                const precioNova = +(costo * (1 + util / 100) * (1 + ivaVal / 100)).toFixed(2);
-                                const baseSpecs = (p.specs && typeof p.specs === 'object') ? p.specs : {};
-
-                                missingRows.push({
+                                missingRows.push(_buildSeedProductRow({
                                     id: skuId,
-                                    parent_id: v ? p.id : null,
-                                    nombre: (localItem && localItem.name) ? localItem.name : (v ? v.name : p.name),
-                                    categoria: (localItem && localItem.category) ? localItem.category : (p.category || "General"),
-                                    modelo: p.model || null,
-                                    descripcion: (localItem && (localItem.descripcionDetallada || localItem.description)) || p.desc || null,
-                                    costo_compra: costo,
-                                    precio_novacliente: precioNova,
-                                    imagenes: p.images || [],
-                                    specs: Object.assign({}, baseSpecs, { porcentaje_utilidad: util, iva: ivaVal }),
-                                    stock: localItem ? (parseInt(localItem.stock) || 0) : (v ? 12 : 15),
-                                    stock_minimo: localItem ? (parseInt(localItem.stockMinimo) || 3) : (v ? 3 : 4),
-                                    ubicacion: (localItem && localItem.ubicacion) || "Almacén Central",
-                                    activo: true
-                                });
+                                    parentId: v ? p.id : null,
+                                    p,
+                                    v,
+                                    localItem: inv[skuId] || null
+                                }));
                             });
 
                             if (missingRows.length > 0) {
@@ -980,96 +1074,38 @@ const NovaSupabase = (function () {
         const inv = (typeof NovaDB !== 'undefined') ? NovaDB.getInventory() : {};
         const rowsMap = new Map();
 
-        // Desglosar productos y variantes (deduplicados por id para evitar conflictos en lote)
         prods.forEach(p => {
-            const specsJson = (p.specs && typeof p.specs === 'object') ? Object.assign({}, p.specs) : {};
-            const imagesJson = p.images || [];
-
             if (p.variants && Array.isArray(p.variants) && p.variants.length > 0) {
                 p.variants.forEach(v => {
-                    const localItem = inv[v.id];
-                    const vStock = localItem ? localItem.stock : 12;
-                    const vMin = localItem ? localItem.stockMinimo : 3;
-                    const vUbic = localItem ? localItem.ubicacion : "Almacén Central";
-                    const costo = (localItem && typeof localItem.costoCompra === 'number' && localItem.costoCompra > 0) ? localItem.costoCompra : (v.costoCompra || 0);
-                    const util = (localItem && typeof localItem.porcentajeUtilidad === 'number') ? localItem.porcentajeUtilidad : 30;
-                    const ivaVal = (localItem && typeof localItem.iva === 'number') ? localItem.iva : 16;
-                    const precioNova = +(costo * (1 + util / 100) * (1 + ivaVal / 100)).toFixed(2);
-                    const rowSpecs = Object.assign({}, specsJson, { porcentaje_utilidad: util, iva: ivaVal });
-
-                    rowsMap.set(v.id, {
+                    if (!_isValidErpSku(v.id)) return;
+                    rowsMap.set(v.id, _buildSeedProductRow({
                         id: v.id,
-                        parent_id: p.id,
-                        nombre: (localItem && localItem.name) ? localItem.name : v.name,
-                        categoria: (localItem && localItem.category) ? localItem.category : (p.category || "General"),
-                        modelo: p.model || null,
-                        descripcion: (localItem && (localItem.descripcionDetallada || localItem.description)) ? (localItem.descripcionDetallada || localItem.description) : (p.desc || null),
-                        costo_compra: costo,
-                        precio_novacliente: precioNova,
-                        imagenes: imagesJson,
-                        specs: rowSpecs,
-                        stock: vStock,
-                        stock_minimo: vMin,
-                        ubicacion: vUbic,
-                        activo: true
-                    });
+                        parentId: p.id,
+                        p,
+                        v,
+                        localItem: inv[v.id] || null
+                    }));
                 });
-            } else {
-                const localItem = inv[p.id];
-                const pStock = localItem ? localItem.stock : 15;
-                const pMin = localItem ? localItem.stockMinimo : 4;
-                const pUbic = localItem ? localItem.ubicacion : "Almacén Central";
-                const costo = (localItem && typeof localItem.costoCompra === 'number' && localItem.costoCompra > 0) ? localItem.costoCompra : (p.costoCompra || 0);
-                const util = (localItem && typeof localItem.porcentajeUtilidad === 'number') ? localItem.porcentajeUtilidad : 30;
-                const ivaVal = (localItem && typeof localItem.iva === 'number') ? localItem.iva : 16;
-                const precioNova = +(costo * (1 + util / 100) * (1 + ivaVal / 100)).toFixed(2);
-                const rowSpecs = Object.assign({}, specsJson, { porcentaje_utilidad: util, iva: ivaVal });
-
-                rowsMap.set(p.id, {
+            } else if (_isValidErpSku(p.id)) {
+                rowsMap.set(p.id, _buildSeedProductRow({
                     id: p.id,
-                    parent_id: null,
-                    nombre: (localItem && localItem.name) ? localItem.name : p.name,
-                    categoria: (localItem && localItem.category) ? localItem.category : (p.category || "General"),
-                    modelo: p.model || null,
-                    descripcion: (localItem && (localItem.descripcionDetallada || localItem.description)) ? (localItem.descripcionDetallada || localItem.description) : (p.desc || null),
-                    costo_compra: costo,
-                    precio_novacliente: precioNova,
-                    imagenes: imagesJson,
-                    specs: rowSpecs,
-                    stock: pStock,
-                    stock_minimo: pMin,
-                    ubicacion: pUbic,
-                    activo: true
-                });
+                    parentId: null,
+                    p,
+                    v: null,
+                    localItem: inv[p.id] || null
+                }));
             }
         });
 
-        // Incluir también productos personalizados creados en el inventario local
         Object.values(inv).forEach(localItem => {
-            if (localItem && localItem.id && !rowsMap.has(localItem.id)) {
-                const costo = parseFloat(localItem.costoCompra) || 0;
-                const util = typeof localItem.porcentajeUtilidad === 'number' ? localItem.porcentajeUtilidad : 30;
-                const ivaVal = typeof localItem.iva === 'number' ? localItem.iva : 16;
-                const precioNova = typeof localItem.precioFinalUSD === 'number'
-                    ? +localItem.precioFinalUSD.toFixed(2)
-                    : +(costo * (1 + util / 100) * (1 + ivaVal / 100)).toFixed(2);
-
-                rowsMap.set(localItem.id, {
+            if (localItem && localItem.id && _isValidErpSku(localItem.id) && !rowsMap.has(localItem.id)) {
+                rowsMap.set(localItem.id, _buildSeedProductRow({
                     id: localItem.id,
-                    parent_id: localItem.parentId || null,
-                    nombre: localItem.name || localItem.id,
-                    categoria: localItem.category || "General",
-                    modelo: null,
-                    descripcion: localItem.descripcionDetallada || localItem.description || null,
-                    costo_compra: costo,
-                    precio_novacliente: precioNova,
-                    imagenes: ['assets/products/default.png'],
-                    specs: { porcentaje_utilidad: util, iva: ivaVal },
-                    stock: parseInt(localItem.stock) || 0,
-                    stock_minimo: parseInt(localItem.stockMinimo) || 3,
-                    ubicacion: localItem.ubicacion || "Almacén Central",
-                    activo: true
-                });
+                    parentId: localItem.parentId || null,
+                    p: null,
+                    v: null,
+                    localItem
+                }));
             }
         });
 
@@ -1181,6 +1217,7 @@ const NovaSupabase = (function () {
                 estacion: p.estacion,
                 vendedor: p.vendedor,
                 tipoPrecio: p.tipo_precio,
+                modoMayor: p.tipo_precio === 'mayor',
                 totalUSD: parseFloat(p.total_usd) || 0,
                 totalBs: parseFloat(p.total_bs) || 0,
                 estado: p.estado
@@ -1220,6 +1257,27 @@ const NovaSupabase = (function () {
 
     function _mapRemoteProductToInv(r, prevItem) {
         const specs = (r.specs && typeof r.specs === 'object') ? r.specs : {};
+        const isDisabled = (r.activo === false || specs.inhabilitado === true);
+        if (isDisabled) {
+            return Object.assign({}, prevItem || {}, {
+                id: r.id,
+                parentId: r.parent_id || (prevItem ? prevItem.parentId : null),
+                name: '',
+                descripcionDetallada: '',
+                description: '',
+                category: r.categoria || (prevItem ? prevItem.category : 'General'),
+                costoCompra: 0,
+                porcentajeUtilidad: 0,
+                iva: (typeof specs.iva === 'number') ? specs.iva : (prevItem?.iva ?? 16),
+                oferta: null,
+                precioFinalUSD: 0,
+                stock: 0,
+                stockMinimo: parseInt(r.stock_minimo) || (prevItem ? prevItem.stockMinimo : 3),
+                ubicacion: r.ubicacion || (prevItem ? prevItem.ubicacion : 'Almacén Central'),
+                inhabilitado: true,
+                activo: false
+            });
+        }
         const cost = parseFloat(r.costo_compra) || 0;
         const util = (typeof specs.porcentaje_utilidad === 'number') ? specs.porcentaje_utilidad : (prevItem?.porcentajeUtilidad ?? 30);
         const ivaVal = (typeof specs.iva === 'number') ? specs.iva : (prevItem?.iva ?? 16);
@@ -1241,7 +1299,9 @@ const NovaSupabase = (function () {
             precioFinalUSD: precioFinal,
             stock: parseInt(r.stock) || 0,
             stockMinimo: parseInt(r.stock_minimo) || (prevItem ? prevItem.stockMinimo : 3),
-            ubicacion: r.ubicacion || (prevItem ? prevItem.ubicacion : 'Almacén Central')
+            ubicacion: r.ubicacion || (prevItem ? prevItem.ubicacion : 'Almacén Central'),
+            inhabilitado: false,
+            activo: true
         });
     }
 
@@ -1333,6 +1393,275 @@ const NovaSupabase = (function () {
         window.products = updatedProducts;
     }
 
+    let _auditLedgerTimer = null;
+
+    function _packAuditLedger() {
+        const voids = (window.NovaDB.getVoidSales ? window.NovaDB.getVoidSales() : []).slice(0, 120).map(v => ({
+            id: v.id, s: v.saleId, ts: v.timestamp, f: v.fechaStr || '', h: v.horaStr || '',
+            c: (v.cliente && v.cliente.nombre) ? v.cliente.nombre : (typeof v.cliente === 'string' ? v.cliente : ''),
+            u: +(Number(v.totalUSD) || 0).toFixed(2), b: +(Number(v.totalBs) || 0).toFixed(2),
+            m: v.motivo || '', r: v.responsable || ''
+        }));
+        const exch = (window.NovaDB.getProductExchanges ? window.NovaDB.getProductExchanges() : []).slice(0, 120).map(e => ({
+            id: e.id, s: e.saleId || '', ts: e.timestamp, f: e.fechaStr || '', h: e.horaStr || '',
+            ri: e.returnedItem?.id || '', rn: e.returnedItem?.name || '', rq: e.returnedQty || 1,
+            ni: e.newItem?.id || '', nn: e.newItem?.name || '', nq: e.newQty || 1,
+            d: +(Number(e.diferenciaUSD) || 0).toFixed(2), m: e.motivo || '', r: e.responsable || ''
+        }));
+        const prices = (window.NovaDB.getPriceChangeLogs ? window.NovaDB.getPriceChangeLogs() : []).slice(0, 150).map(p => ({
+            id: p.id, ts: p.timestamp, f: p.fechaStr || '', h: p.horaStr || '',
+            k: p.sku || '', n: p.name || '',
+            c0: +(Number(p.costoAnterior) || 0).toFixed(2), c1: +(Number(p.costoNuevo) || 0).toFixed(2),
+            p0: +(Number(p.precioAnterior) || 0).toFixed(2), p1: +(Number(p.precioNuevo) || 0).toFixed(2),
+            u0: +(Number(p.utilidadAnterior) || 0).toFixed(1), u1: +(Number(p.utilidadNueva) || 0).toFixed(1),
+            r: p.usuario || '', m: p.motivo || ''
+        }));
+        return JSON.stringify({ v: voids, x: exch, p: prices });
+    }
+
+    function _applyRemoteAuditLedger(rawJson) {
+        if (!rawJson) return false;
+        let parsed = null;
+        try { parsed = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson; } catch (e) { return false; }
+        if (!parsed || typeof parsed !== 'object') return false;
+
+        let changed = false;
+        const mergeById = (storageKey, mappedRemote) => {
+            if (!Array.isArray(mappedRemote)) return;
+            let local = [];
+            try { local = JSON.parse(localStorage.getItem(storageKey) || '[]'); } catch (e) { local = []; }
+            const map = new Map();
+            mappedRemote.forEach(item => { if (item && item.id) map.set(item.id, item); });
+            local.forEach(item => { if (item && item.id && !map.has(item.id)) map.set(item.id, item); });
+            const merged = Array.from(map.values()).sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)).slice(0, 300);
+            const nextStr = JSON.stringify(merged);
+            if (nextStr !== localStorage.getItem(storageKey)) {
+                localStorage.setItem(storageKey, nextStr);
+                changed = true;
+            }
+        };
+
+        if (Array.isArray(parsed.v)) {
+            mergeById('nova_erp_sale_voids', parsed.v.map(v => ({
+                id: v.id, saleId: v.s, timestamp: v.ts, fechaStr: v.f || '', horaStr: v.h || '',
+                cliente: { nombre: v.c || 'Cliente' }, totalUSD: v.u || 0, totalBs: v.b || 0,
+                motivo: v.m || '', responsable: v.r || ''
+            })));
+        }
+        if (Array.isArray(parsed.x)) {
+            mergeById('nova_erp_product_exchanges', parsed.x.map(e => ({
+                id: e.id, saleId: e.s || 'S/F', timestamp: e.ts, fechaStr: e.f || '', horaStr: e.h || '',
+                returnedItem: { id: e.ri || '', name: e.rn || '' }, returnedQty: e.rq || 1,
+                newItem: { id: e.ni || '', name: e.nn || '' }, newQty: e.nq || 1,
+                diferenciaUSD: e.d || 0, motivo: e.m || '', responsable: e.r || ''
+            })));
+        }
+        if (Array.isArray(parsed.p)) {
+            mergeById('nova_erp_price_change_log', parsed.p.map(p => ({
+                id: p.id, timestamp: p.ts, fechaStr: p.f || '', horaStr: p.h || '',
+                sku: p.k || '', name: p.n || '',
+                costoAnterior: p.c0 || 0, costoNuevo: p.c1 || 0,
+                precioAnterior: p.p0 || 0, precioNuevo: p.p1 || 0,
+                utilidadAnterior: p.u0 || 0, utilidadNueva: p.u1 || 0,
+                usuario: p.r || '', motivo: p.m || ''
+            })));
+        }
+        return changed;
+    }
+
+    function _scheduleAuditLedgerSync() {
+        if (typeof window.NovaDB === 'undefined') return;
+        if (_auditLedgerTimer) clearTimeout(_auditLedgerTimer);
+        _auditLedgerTimer = setTimeout(() => {
+            _enqueue('upsert', 'configuracion', {
+                id: 'audit_ledger',
+                empresa_lema: _packAuditLedger(),
+                updated_at: new Date().toISOString()
+            });
+        }, 600);
+    }
+
+    function _refreshActiveViewsAfterSync() {
+        if (typeof currentView !== 'undefined' && currentView === 'dashboard' && typeof renderDashboardView === 'function') {
+            renderDashboardView();
+        }
+        if (typeof currentView !== 'undefined' && currentView === 'reports' && typeof NovaReports !== 'undefined' && typeof NovaReports.renderReportsView === 'function') {
+            NovaReports.renderReportsView();
+        }
+        const repModal = document.getElementById('reportViewerModal');
+        if (repModal && repModal.classList.contains('active') && typeof NovaReports !== 'undefined' && typeof NovaReports.setDateRangeInModal === 'function') {
+            const sel = document.getElementById('reportModalPeriodSelect');
+            if (sel) NovaReports.setDateRangeInModal(sel.value);
+        }
+    }
+
+    async function _uploadMissingRows(table, localRows, mapFn) {
+        if (!Array.isArray(localRows) || localRows.length === 0) return 0;
+        const existingRes = await _fetchAllPaginated(table, 'id');
+        if (existingRes.error) return 0;
+        const existingIds = new Set((existingRes.data || []).map(r => r.id));
+        const missing = localRows.filter(r => r && r.id && !existingIds.has(r.id)).map(mapFn);
+        if (missing.length === 0) return 0;
+        for (let i = 0; i < missing.length; i += 50) {
+            await _client.from(table).upsert(missing.slice(i, i + 50), { onConflict: 'id', ignoreDuplicates: true });
+        }
+        return missing.length;
+    }
+
+    async function _backfillLocalReportsToCloud() {
+        if (!_client || !_isOnline || typeof window.NovaDB === 'undefined') return false;
+        let uploaded = 0;
+
+        try {
+            const sales = window.NovaDB.getSales ? window.NovaDB.getSales() : [];
+            uploaded += await _uploadMissingRows('ventas', sales, s => {
+                const mp = Array.isArray(s.metodosPago) ? s.metodosPago.map(m => Object.assign({}, m)) : [];
+                if (s.modoMayor) {
+                    if (mp.length === 0) mp.push({ metodo: s.tipoDocumento === 'presupuesto' ? 'Presupuesto' : 'Contado', montoUSD: s.totalUSD || 0, montoBs: s.totalBs || 0 });
+                    mp[0].modoMayor = true;
+                }
+                if (s.anulada) {
+                    if (mp.length === 0) mp.push({ metodo: 'Anulada', montoUSD: 0, montoBs: 0 });
+                    mp[0].anulada = true;
+                    mp[0].motivoAnulacion = s.motivoAnulacion || '';
+                    mp[0].fechaAnulacionStr = s.fechaAnulacionStr || '';
+                    mp[0].responsableAnulacion = s.responsableAnulacion || '';
+                }
+                return {
+                    id: s.id,
+                    timestamp: s.timestamp,
+                    fecha_str: s.fechaStr || '',
+                    hora_str: s.horaStr || '',
+                    cliente: s.cliente || {},
+                    items: s.items || [],
+                    tipo_precio: s.tipoPrecio || 'publico',
+                    tipo_documento: s.tipoDocumento || 'factura',
+                    tasa_bcv: s.tasaBCV || 0,
+                    total_usd: s.totalUSD || 0,
+                    total_bs: s.totalBs || 0,
+                    metodos_pago: mp,
+                    monto_pagado_usd: s.montoPagadoUSD || 0,
+                    monto_pagado_bs: s.montoPagadoBs || 0,
+                    vuelto_usd: s.vueltoUSD || 0,
+                    vuelto_bs: s.vueltoBs || 0,
+                    vendedor: s.vendedor || 'Caja Principal'
+                };
+            });
+
+            const expenses = window.NovaDB.getExpenses ? window.NovaDB.getExpenses() : [];
+            uploaded += await _uploadMissingRows('egresos', expenses, e => ({
+                id: e.id,
+                timestamp: e.timestamp,
+                fecha_str: e.fechaStr || '',
+                concepto: e.concepto || '',
+                categoria: e.categoria || 'General',
+                monto_usd: e.montoUSD || 0,
+                monto_bs: e.montoBs || 0,
+                metodo_pago: e.metodoPago || 'Efectivo USD'
+            }));
+
+            const purchases = window.NovaDB.getPurchases ? window.NovaDB.getPurchases() : [];
+            uploaded += await _uploadMissingRows('compras', purchases, c => {
+                const cleanNotes = String(c.notas || '').replace(/\s*\[\[CXP:.*?\]\]/, '').trim();
+                let notas = cleanNotes;
+                if (c.esCredito || c.pagadoCredito) {
+                    const meta = JSON.stringify({
+                        c: !!c.esCredito,
+                        p: !!c.pagadoCredito,
+                        t: c.terminoComercial || '30 Días (Crédito)',
+                        v: c.fechaVencimiento || ''
+                    });
+                    notas = cleanNotes ? `${cleanNotes} [[CXP:${meta}]]` : `[[CXP:${meta}]]`;
+                }
+                return {
+                    id: c.id,
+                    timestamp: c.timestamp,
+                    fecha_str: c.fechaStr || '',
+                    proveedor_id: c.proveedorId || '',
+                    proveedor_nombre: c.proveedorNombre || '',
+                    factura_numero: c.facturaNumero || '',
+                    items: c.items || [],
+                    total_usd: c.totalUSD || 0,
+                    notas
+                };
+            });
+
+            const shifts = window.NovaDB.getCashShifts ? window.NovaDB.getCashShifts() : [];
+            uploaded += await _uploadMissingRows('turnos_caja', shifts, _buildShiftCloudRow);
+
+            const customers = window.NovaDB.getCustomers ? window.NovaDB.getCustomers() : [];
+            uploaded += await _uploadMissingRows('clientes', customers, c => ({
+                id: c.id,
+                nombre: c.nombre || '',
+                rif: c.rif || '',
+                telefono: c.telefono || '',
+                direccion: c.direccion || '',
+                tipo: c.tipo || 'cliente',
+                notas: c.notas || ''
+            }));
+
+            const suppliers = window.NovaDB.getSuppliers ? window.NovaDB.getSuppliers() : [];
+            uploaded += await _uploadMissingRows('proveedores', suppliers, s => ({
+                id: s.id,
+                razon_social: s.razonSocial || '',
+                rif: s.rif || '',
+                telefono: s.telefono || '',
+                contacto: s.contacto || '',
+                rubro: s.rubro || ''
+            }));
+
+            // Backfill bitácora compacta (anulaciones, cambios de mercancía, ajustes de precio)
+            const localVoids = window.NovaDB.getVoidSales ? window.NovaDB.getVoidSales() : [];
+            const localExch = window.NovaDB.getProductExchanges ? window.NovaDB.getProductExchanges() : [];
+            const localPrices = window.NovaDB.getPriceChangeLogs ? window.NovaDB.getPriceChangeLogs() : [];
+            if (localVoids.length > 0 || localExch.length > 0 || localPrices.length > 0) {
+                const { data: ledgerRow } = await _client
+                    .from('configuracion')
+                    .select('empresa_lema')
+                    .eq('id', 'audit_ledger')
+                    .maybeSingle();
+                if (ledgerRow && ledgerRow.empresa_lema) {
+                    _applyRemoteAuditLedger(ledgerRow.empresa_lema);
+                }
+                const packed = _packAuditLedger();
+                if (!ledgerRow || ledgerRow.empresa_lema !== packed) {
+                    await _client.from('configuracion').upsert([{
+                        id: 'audit_ledger',
+                        empresa_lema: packed,
+                        updated_at: new Date().toISOString()
+                    }], { onConflict: 'id' });
+                    uploaded++;
+                }
+            }
+
+            // Backfill Kardex/Mermas solo si movimientos_stock está vacío en la nube
+            const localLogs = window.NovaDB.getStockLogs ? window.NovaDB.getStockLogs() : [];
+            if (localLogs.length > 0) {
+                const { count } = await _client.from('movimientos_stock').select('*', { count: 'exact', head: true });
+                if (count === 0) {
+                    const batch = localLogs.slice(0, 150).reverse().map(l => ({
+                        producto_id: l.productId,
+                        new_stock: parseInt(l.newStock) || 0,
+                        reason: `${l.reason || 'Movimiento'} [[SL:${parseInt(l.oldStock) || 0},${parseInt(l.diff) || 0},${l.user || 'Sistema'}]]`
+                    }));
+                    for (let i = 0; i < batch.length; i += 50) {
+                        await _client.from('movimientos_stock').insert(batch.slice(i, i + 50));
+                    }
+                    uploaded += batch.length;
+                }
+            }
+
+            if (uploaded > 0) {
+                console.log(`[NovaSupabase] Respaldo inicial completado: ${uploaded} registros de reportes subidos a la nube.`);
+                if (typeof _notifyOtherPCs === 'function') _notifyOtherPCs('reportes_backfill');
+            }
+            return uploaded > 0;
+        } catch (e) {
+            console.warn('[NovaSupabase] Aviso en respaldo inicial de reportes:', e);
+            return false;
+        }
+    }
+
     async function _fetchAllPaginated(table, selectCols, orderCol) {
         const allRows = [];
         const pageSize = 1000;
@@ -1367,13 +1696,19 @@ const NovaSupabase = (function () {
             let cashOrSalesChanged = false;
             let purchasesChanged = false;
 
-            // 0. CONFIGURACIÓN Y TASA BCV DESDE LA NUBE
+            // 0. CONFIGURACIÓN, TASA BCV Y BITÁCORA COMPACTA DE AUDITORÍA DESDE LA NUBE
             try {
-                const { data: remoteCfg, error: cfgErr } = await _client
+                const { data: cfgRows, error: cfgErr } = await _client
                     .from('configuracion')
                     .select('*')
-                    .eq('id', 'default')
-                    .maybeSingle();
+                    .in('id', ['default', 'audit_ledger']);
+
+                const remoteCfg = (!cfgErr && Array.isArray(cfgRows)) ? cfgRows.find(r => r.id === 'default') : null;
+                const remoteAudit = (!cfgErr && Array.isArray(cfgRows)) ? cfgRows.find(r => r.id === 'audit_ledger') : null;
+
+                if (remoteAudit && remoteAudit.empresa_lema) {
+                    if (_applyRemoteAuditLedger(remoteAudit.empresa_lema)) anyChanged = true;
+                }
 
                 if (!cfgErr && remoteCfg) {
                     const localSettings = window.NovaDB.getSettings();
@@ -1426,7 +1761,7 @@ const NovaSupabase = (function () {
             // 1. PRODUCTOS E INVENTARIO (Fuente única de verdad)
             const prodRes = await _fetchAllPaginated(
                 'productos',
-                'id, parent_id, nombre, categoria, descripcion, costo_compra, precio_novacliente, specs, stock, stock_minimo, ubicacion, imagenes'
+                'id, parent_id, nombre, categoria, descripcion, costo_compra, precio_novacliente, specs, stock, stock_minimo, ubicacion, imagenes, activo'
             );
             if (!prodRes.error && Array.isArray(prodRes.data) && prodRes.data.length > 0) {
                 const prevInv = window.NovaDB.getInventory();
@@ -1434,11 +1769,10 @@ const NovaSupabase = (function () {
                 const freshInv = Object.assign({}, prevInv);
                 const rowsById = {};
                 const invalidRemoteIds = [];
-                const stdSkuRegex = /^[A-Z]{3}\d{3}$/;
 
                 prodRes.data.forEach(r => {
-                    const sku = String(r.id || '').trim().toUpperCase();
-                    if (!stdSkuRegex.test(sku)) {
+                    const sku = String(r.id || '').trim();
+                    if (!_isValidErpSku(sku)) {
                         invalidRemoteIds.push(r.id);
                         delete freshInv[r.id];
                         return;
@@ -1448,7 +1782,7 @@ const NovaSupabase = (function () {
                 });
 
                 Object.keys(freshInv).forEach(k => {
-                    if (!stdSkuRegex.test(String(k || '').trim().toUpperCase())) {
+                    if (!_isValidErpSku(k)) {
                         delete freshInv[k];
                     }
                 });
@@ -1483,7 +1817,7 @@ const NovaSupabase = (function () {
                     rif: rc.rif,
                     telefono: rc.telefono || '',
                     direccion: rc.direccion || '',
-                    tipo: 'cliente',
+                    tipo: rc.tipo || 'cliente',
                     notas: rc.notas || ''
                 }));
                 if (!mappedCust.some(c => c.id === 'CLI-001')) {
@@ -1510,11 +1844,13 @@ const NovaSupabase = (function () {
 
             // 3. VENTAS Y FACTURACIÓN
             const salesRes = await _fetchAllPaginated('ventas', '*', 'timestamp');
-            if (!salesRes.error && Array.isArray(salesRes.data)) {
+            if (!salesRes.error && Array.isArray(salesRes.data) && salesRes.data.length > 0) {
                 const mappedSales = salesRes.data.map(s => {
                     const mp = Array.isArray(s.metodos_pago) ? s.metodos_pago : [];
                     const isCredit = mp.some(m => m && /cr[eé]dito/i.test(String(m.metodo || '')));
                     const isPaidCredit = mp.some(m => m && m.pagadoCredito === true);
+                    const voidMeta = mp.find(m => m && m.anulada === true) || null;
+                    const isWholesale = mp.some(m => m && m.modoMayor === true);
                     return {
                         id: s.id,
                         timestamp: Number(s.timestamp) || (s.created_at ? new Date(s.created_at).getTime() : Date.now()),
@@ -1523,6 +1859,7 @@ const NovaSupabase = (function () {
                         cliente: s.cliente || { nombre: 'Cliente Mostrador', rif: 'V-00000000' },
                         items: Array.isArray(s.items) ? s.items : [],
                         tipoPrecio: s.tipo_precio || 'publico',
+                        modoMayor: isWholesale,
                         tipoDocumento: s.tipo_documento || 'factura',
                         tasaBCV: parseFloat(s.tasa_bcv) || 0,
                         totalUSD: parseFloat(s.total_usd) || 0,
@@ -1531,6 +1868,10 @@ const NovaSupabase = (function () {
                         esCredito: isCredit,
                         pagadoCredito: isPaidCredit,
                         estadoPago: isCredit ? (isPaidCredit ? 'pagado' : 'pendiente') : 'pagado',
+                        anulada: !!voidMeta,
+                        motivoAnulacion: voidMeta ? (voidMeta.motivoAnulacion || '') : '',
+                        fechaAnulacionStr: voidMeta ? (voidMeta.fechaAnulacionStr || '') : '',
+                        responsableAnulacion: voidMeta ? (voidMeta.responsableAnulacion || '') : '',
                         montoPagadoUSD: parseFloat(s.monto_pagado_usd) || 0,
                         montoPagadoBs: parseFloat(s.monto_pagado_bs) || 0,
                         vueltoUSD: parseFloat(s.vuelto_usd) || 0,
@@ -1556,7 +1897,7 @@ const NovaSupabase = (function () {
                 .select('*')
                 .order('timestamp', { ascending: false });
 
-            if (!expErr && Array.isArray(remoteExp)) {
+            if (!expErr && Array.isArray(remoteExp) && remoteExp.length > 0) {
                 const mappedExp = remoteExp.map(e => ({
                     id: e.id,
                     timestamp: Number(e.timestamp) || (e.created_at ? new Date(e.created_at).getTime() : Date.now()),
@@ -1604,7 +1945,7 @@ const NovaSupabase = (function () {
                 .select('*')
                 .order('timestamp', { ascending: false });
 
-            if (!purchErr && Array.isArray(remotePurch)) {
+            if (!purchErr && Array.isArray(remotePurch) && remotePurch.length > 0) {
                 const mappedPurch = remotePurch.map(c => {
                     const str = String(c.notas || '');
                     const m = str.match(/\[\[CXP:(.*?)\]\]/);
@@ -1645,17 +1986,28 @@ const NovaSupabase = (function () {
                 .order('created_at', { ascending: false });
 
             if (!shiftErr && Array.isArray(remoteShifts) && remoteShifts.length > 0) {
-                const mappedShifts = remoteShifts.map(t => ({
-                    id: t.id,
-                    fechaApertura: t.fecha_apertura || '',
-                    fechaCierre: t.fecha_cierre || null,
-                    montoInicialUSD: parseFloat(t.monto_inicial_usd) || 0,
-                    montoInicialBs: parseFloat(t.monto_inicial_bs) || 0,
-                    estado: t.estado || 'cerrada',
-                    ventasIds: Array.isArray(t.ventas_ids) ? t.ventas_ids : [],
-                    egresosIds: Array.isArray(t.egresos_ids) ? t.egresos_ids : [],
-                    arqueoFisico: t.arqueo_fisico || null
-                }));
+                const mappedShifts = remoteShifts.map(t => {
+                    const rc = (t.arqueo_fisico && t.arqueo_fisico.resumenCierre) ? t.arqueo_fisico.resumenCierre : null;
+                    return {
+                        id: t.id,
+                        fechaApertura: t.fecha_apertura || '',
+                        fechaCierre: t.fecha_cierre || null,
+                        montoInicialUSD: parseFloat(t.monto_inicial_usd) || 0,
+                        montoInicialBs: parseFloat(t.monto_inicial_bs) || 0,
+                        estado: t.estado || 'cerrada',
+                        ventasIds: Array.isArray(t.ventas_ids) ? t.ventas_ids : [],
+                        egresosIds: Array.isArray(t.egresos_ids) ? t.egresos_ids : [],
+                        arqueoFisico: t.arqueo_fisico || null,
+                        ...(rc ? {
+                            totalVentasUSD: parseFloat(rc.totalVentasUSD) || 0,
+                            totalVentasBs: parseFloat(rc.totalVentasBs) || 0,
+                            totalesPorMetodo: rc.totalesPorMetodo || null,
+                            totalesPorBanco: rc.totalesPorBanco || null,
+                            usuario: rc.usuario || 'MASTER',
+                            tasaBCV: parseFloat(rc.tasaBCV) || 0
+                        } : {})
+                    };
+                });
                 // Mantener un turno abierto si todos los remotos están cerrados, o adoptar el remoto abierto
                 const localShifts = window.NovaDB.getCashShifts ? window.NovaDB.getCashShifts() : [];
                 const localOpen = localShifts.find(s => s.estado === 'abierta' || s.estado === 'abierto');
@@ -1686,6 +2038,44 @@ const NovaSupabase = (function () {
                 }
             }
 
+            // 8. MOVIMIENTOS DE STOCK (KARDEX Y MERMAS) - Últimos 300 registros ligeros
+            try {
+                const { data: remoteMovs, error: movErr } = await _client
+                    .from('movimientos_stock')
+                    .select('id, producto_id, new_stock, reason, created_at')
+                    .order('id', { ascending: false })
+                    .limit(300);
+
+                if (!movErr && Array.isArray(remoteMovs) && remoteMovs.length > 0) {
+                    const mappedLogs = remoteMovs.map(m => {
+                        const rawReason = String(m.reason || '');
+                        const slMatch = rawReason.match(/\[\[SL:(-?\d+),(-?\d+),(.*?)\]\]/);
+                        const cleanReason = rawReason.replace(/\s*\[\[SL:.*?\]\]/, '').trim();
+                        const dt = m.created_at ? new Date(m.created_at) : new Date();
+                        const oldSt = slMatch ? (parseInt(slMatch[1]) || 0) : (parseInt(m.new_stock) || 0);
+                        const diffSt = slMatch ? (parseInt(slMatch[2]) || 0) : 0;
+                        return {
+                            productId: m.producto_id,
+                            oldStock: oldSt,
+                            newStock: parseInt(m.new_stock) || 0,
+                            diff: diffSt,
+                            reason: cleanReason || 'Sincronización',
+                            user: slMatch ? (slMatch[3] || 'Sistema') : 'Sistema',
+                            timestamp: dt.getTime(),
+                            fechaStr: dt.toLocaleDateString('es-VE'),
+                            horaStr: dt.toLocaleTimeString('es-VE', { hour: '2-digit', minute: '2-digit', hour12: true })
+                        };
+                    });
+                    const newLogsJson = JSON.stringify(mappedLogs);
+                    if (newLogsJson !== localStorage.getItem('nova_erp_stock_logs')) {
+                        localStorage.setItem('nova_erp_stock_logs', newLogsJson);
+                        anyChanged = true;
+                    }
+                }
+            } catch (movEx) {
+                console.warn('[NovaSupabase] Error sincronizando Kardex/Mermas:', movEx);
+            }
+
             // Refrescar únicamente las vistas afectadas
             if (productsChanged) {
                 if (typeof renderInventoryView === 'function') renderInventoryView();
@@ -1701,6 +2091,9 @@ const NovaSupabase = (function () {
             if (purchasesChanged) {
                 if (typeof renderPurchasesView === 'function') renderPurchasesView();
             }
+            if (anyChanged) {
+                _refreshActiveViewsAfterSync();
+            }
 
             return anyChanged;
         } catch (e) {
@@ -1711,9 +2104,33 @@ const NovaSupabase = (function () {
         }
     }
 
-    function _subscribeRealtime() {
-        if (!_client || _realtimeChannel) return;
+    function _notifyOtherPCs(reason = 'sync') {
+        if (!_broadcastChannel || !_broadcastReady) return;
         try {
+            _broadcastChannel.send({
+                type: 'broadcast',
+                event: 'erp-sync',
+                payload: { ts: Date.now(), reason }
+            }).catch(() => { });
+        } catch (e) { }
+    }
+
+    function _subscribeRealtime() {
+        if (!_client) return;
+        try {
+            // Bus Broadcast en Tiempo Real (funciona sin requerir publicación Postgres en Supabase)
+            if (!_broadcastChannel) {
+                _broadcastChannel = _client
+                    .channel('nova-erp-sync-bus', { config: { broadcast: { self: false } } })
+                    .on('broadcast', { event: 'erp-sync' }, () => {
+                        _scheduleRealtimePull();
+                    })
+                    .subscribe((status) => {
+                        _broadcastReady = (status === 'SUBSCRIBED');
+                    });
+            }
+
+            if (_realtimeChannel) return;
             _realtimeChannel = _client
                 .channel('nova-erp-realtime')
                 .on('postgres_changes', { event: '*', schema: 'public', table: 'productos' }, (payload) => {
@@ -1745,7 +2162,7 @@ const NovaSupabase = (function () {
                             rif: rc.rif,
                             telefono: rc.telefono || '',
                             direccion: rc.direccion || '',
-                            tipo: 'cliente',
+                            tipo: rc.tipo || 'cliente',
                             notas: rc.notas || ''
                         };
                         if (idx !== -1) list[idx] = mapped;
@@ -1754,16 +2171,25 @@ const NovaSupabase = (function () {
                     localStorage.setItem('nova_erp_customers', JSON.stringify(list));
                     if (typeof renderCustomersView === 'function') renderCustomersView();
                     if (typeof renderPOSCustomerSelect === 'function') renderPOSCustomerSelect();
+                    _refreshActiveViewsAfterSync();
                 })
                 .on('postgres_changes', { event: '*', schema: 'public', table: 'ventas' }, () => _scheduleRealtimePull())
                 .on('postgres_changes', { event: '*', schema: 'public', table: 'egresos' }, () => _scheduleRealtimePull())
                 .on('postgres_changes', { event: '*', schema: 'public', table: 'compras' }, () => _scheduleRealtimePull())
                 .on('postgres_changes', { event: '*', schema: 'public', table: 'proveedores' }, () => _scheduleRealtimePull())
                 .on('postgres_changes', { event: '*', schema: 'public', table: 'turnos_caja' }, () => _scheduleRealtimePull())
+                .on('postgres_changes', { event: '*', schema: 'public', table: 'movimientos_stock' }, () => _scheduleRealtimePull())
                 .on('postgres_changes', { event: '*', schema: 'public', table: 'configuracion' }, (payload) => {
                     if (typeof window.NovaDB === 'undefined') return;
                     const newRow = payload.new;
                     if (!newRow) return;
+
+                    if (newRow.id === 'audit_ledger') {
+                        if (_applyRemoteAuditLedger(newRow.empresa_lema)) {
+                            _refreshActiveViewsAfterSync();
+                        }
+                        return;
+                    }
 
                     const local = window.NovaDB.getSettings();
                     let changed = false;
@@ -1808,6 +2234,7 @@ const NovaSupabase = (function () {
                         if (typeof renderInventoryTable === 'function' && typeof currentView !== 'undefined' && currentView === 'inventory') {
                             renderInventoryTable();
                         }
+                        _refreshActiveViewsAfterSync();
                     }
                 })
                 .on('postgres_changes', { event: '*', schema: 'public', table: 'pedidos_mostrador' }, async () => {
@@ -1839,7 +2266,12 @@ const NovaSupabase = (function () {
             await _client.from('proveedores').delete().neq('id', '___NONE___');
             await _client.from('turnos_caja').delete().neq('id', '___NONE___');
             await _client.from('movimientos_stock').delete().neq('id', 0);
-            await _client.from('clientes').delete().neq('id', 'CLI-001');
+            await _client.from('configuracion').upsert([{
+                id: 'audit_ledger',
+                empresa_lema: JSON.stringify({ v: [], x: [], p: [] }),
+                updated_at: new Date().toISOString()
+            }], { onConflict: 'id' });
+            await _client.from('clientes').delete().not('id', 'in', '("CLI-001","CLI-TALLER")');
 
             const defCustRow = {
                 id: "CLI-001",

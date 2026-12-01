@@ -17,10 +17,22 @@
 let currentView = 'dashboard';
 let posCart = [];
 let posSelectedCustomer = null;
-let posPriceTier = 'publico'; // 'publico' | 'novacliente'
 let posCurrentCategory = 'Todos';
 const POS_DEFAULT_PAGE_SIZE = 36;
 let posVisibleLimit = POS_DEFAULT_PAGE_SIZE;
+
+function _escHtml(str) {
+    return String(str == null ? '' : str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function _normPhoneOrRifQuery(str) {
+    return String(str || '').toLowerCase().replace(/[\s-]/g, '');
+}
 
 // ==========================================
 // 1. INICIALIZACIÓN Y NAVEGACIÓN SPA
@@ -70,7 +82,9 @@ function setupBroadcastSync() {
                 }
             };
         }
-    } catch (e) { }
+    } catch (e) {
+        console.warn('[setupBroadcastSync] BroadcastChannel no disponible:', e);
+    }
 }
 
 function navigateTo(viewName) {
@@ -315,8 +329,11 @@ function applySystemRates(bcvInput, intInput, options = {}) {
         if (typeof BroadcastChannel !== 'undefined') {
             const bc = new BroadcastChannel('nova_pos_channel');
             bc.postMessage({ type: 'BCV_RATE_UPDATED', rate: newBCV, internalRate: newInt });
+            bc.close();
         }
-    } catch (e) { }
+    } catch (e) {
+        console.warn('[saveRates] BroadcastChannel:', e);
+    }
 
     if (options.closeRateModal) {
         closeModal('rateSettingsModal');
@@ -379,7 +396,7 @@ function renderDashboardView() {
     if (elSalesMeta) elSalesMeta.innerText = `Bs. ${todayBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} · ${salesToday.length} ${salesToday.length === 1 ? 'operación hoy' : 'operaciones hoy'}`;
 
     // 2. Cuentas por Cobrar (Clientes)
-    const pendingReceivables = sales.filter(s => typeof _isSalePendingCredit === 'function' ? _isSalePendingCredit(s) : (s.esCredito && !s.pagadoCredito));
+    const pendingReceivables = sales.filter(s => typeof NovaDB.isSalePendingCredit === 'function' ? NovaDB.isSalePendingCredit(s) : (s.esCredito && !s.pagadoCredito));
     const recUSD = pendingReceivables.reduce((acc, s) => acc + (parseFloat(s.totalUSD) || 0), 0);
     const elRecUSD = document.getElementById('dashReceivablesUSD');
     const elRecMeta = document.getElementById('dashReceivablesMeta');
@@ -395,9 +412,9 @@ function renderDashboardView() {
     if (elPayUSD) elPayUSD.innerText = `$${payUSD.toFixed(2)}`;
     if (elPayMeta) elPayMeta.innerText = `${pendingPayables.length} ${pendingPayables.length === 1 ? 'compromiso pendiente' : 'compromisos pendientes'} con proveedores`;
 
-    // 4. Estado del Inventario
+    // 4. Estado del Inventario (excluye códigos inhabilitados/vacíos)
     const inv = NovaDB.getInventory ? NovaDB.getInventory() : {};
-    const items = Object.values(inv);
+    const items = Object.values(inv).filter(it => it && !it.inhabilitado && it.activo !== false);
     const outOfStock = items.filter(it => (parseInt(it.stock) || 0) <= 0);
     const lowStock = items.filter(it => {
         const st = parseInt(it.stock) || 0;
@@ -440,7 +457,7 @@ function renderDashboardView() {
             recentList.innerHTML = recent.map(s => {
                 const cName = (s.cliente && s.cliente.nombre) ? s.cliente.nombre : 'Cliente Mostrador';
                 const mpName = (Array.isArray(s.metodosPago) && s.metodosPago[0] && s.metodosPago[0].metodo) ? s.metodosPago[0].metodo : (s.metodoPago || 'Contado');
-                const isPendingCred = (typeof _isSalePendingCredit === 'function') ? _isSalePendingCredit(s) : (s.esCredito && !s.pagadoCredito);
+                const isPendingCred = (typeof NovaDB.isSalePendingCredit === 'function') ? NovaDB.isSalePendingCredit(s) : (s.esCredito && !s.pagadoCredito);
                 const badgeClass = isPendingCred ? 'dash-tag-warn' : 'dash-tag-ok';
                 const badgeLabel = isPendingCred ? 'Crédito Pendiente' : mpName;
                 return `
@@ -492,18 +509,45 @@ function renderDashboardView() {
             `);
         }
 
+        const lowMarginItems = items.filter(it => {
+            if (typeof isProductOfferActive === 'function' && isProductOfferActive(it)) return false;
+            const cost = parseFloat(it.costoCompra) || 0;
+            const util = (typeof getEffectiveProductUtility === 'function')
+                ? getEffectiveProductUtility(it)
+                : (parseFloat(it.porcentajeUtilidad) || 0);
+            return cost > 0 && util < 15;
+        });
+
+        if (lowMarginItems.length > 0) {
+            const firstLow = lowMarginItems[0];
+            alertRows.push(`
+                <div class="dash-list-row">
+                    <div class="dash-list-main">
+                        <span class="dash-list-title">${lowMarginItems.length} producto(s) con margen bajo (&lt; 15%)</span>
+                        <span class="dash-list-sub">Ej: ${_escHtml(firstLow.id)} · ${_escHtml(firstLow.name || 'Repuesto')} (${(typeof getEffectiveProductUtility === 'function' ? getEffectiveProductUtility(firstLow) : 0).toFixed(1)}%)</span>
+                    </div>
+                    <div class="dash-list-right" style="display:flex; align-items:center; gap:8px;">
+                        <button type="button" class="btn-secondary" style="padding:4px 9px; font-size:0.75rem;" onclick="navigateTo('inventory'); openEditProductModal('${_escHtml(firstLow.id)}')">Revisar</button>
+                        <span class="dash-tag dash-tag-warn">Margen</span>
+                    </div>
+                </div>
+            `);
+        }
+
         const criticalItems = [...outOfStock, ...lowStock].slice(0, 4);
         criticalItems.forEach(it => {
             const st = parseInt(it.stock) || 0;
             const isOut = st <= 0;
+            const safeId = _escHtml(it.id);
             alertRows.push(`
                 <div class="dash-list-row">
                     <div class="dash-list-main">
-                        <span class="dash-list-title">${it.id} · ${it.name || 'Repuesto'}</span>
-                        <span class="dash-list-sub">${it.category || 'General'} · Mínimo: ${it.stockMinimo || 3} und.</span>
+                        <span class="dash-list-title">${safeId} · ${_escHtml(it.name || 'Repuesto')}</span>
+                        <span class="dash-list-sub">${_escHtml(it.category || 'General')} · Mínimo: ${it.stockMinimo || 3} und.</span>
                     </div>
-                    <div class="dash-list-right">
+                    <div class="dash-list-right" style="display:flex; align-items:center; gap:8px;">
                         <div class="dash-list-amount">${st} und.</div>
+                        <button type="button" class="btn-secondary" style="padding:4px 9px; font-size:0.75rem;" onclick="quickRestockProduct('${safeId}')">+ Reponer</button>
                         <span class="dash-tag ${isOut ? 'dash-tag-danger' : 'dash-tag-warn'}">${isOut ? 'Agotado' : 'Stock Bajo'}</span>
                     </div>
                 </div>
@@ -518,8 +562,21 @@ function renderDashboardView() {
     }
 }
 
-function promptEditBCV() {
-    openRateSettingsModal();
+/**
+ * Abre la vista de Compras y pre-carga el producto seleccionado para reposición rápida desde el Dashboard.
+ */
+function quickRestockProduct(productId) {
+    if (!productId) return;
+    const inv = (typeof NovaDB !== 'undefined' && NovaDB.getInventory) ? NovaDB.getInventory() : {};
+    const item = inv[productId];
+    navigateTo('purchases');
+    openAddPurchaseModal();
+    if (item && typeof selectPurProduct === 'function') {
+        const cost = parseFloat(item.costoCompra) || 0;
+        setTimeout(() => {
+            selectPurProduct(item.id, item.name || item.id, cost);
+        }, 180);
+    }
 }
 
 function setupKeyboardShortcuts() {
@@ -580,7 +637,7 @@ function renderPOSCategoryPills() {
     const cats = [
         "Todos", "Refrigeración", "Aires Acondicionados", "Lavadoras",
         "Licuadoras", "Motores", "Protectores", "Capacitores",
-        "Químicos", "Herramientas", "Bombas de Agua", "Eléctrico", "Neveras / Cavas"
+        "Químicos", "Herramientas", "Bombas de Agua", "Eléctrico", "Neveras / Cavas", "Automotriz"
     ];
     const container = document.getElementById('posCatTabs');
     if (!container) return;
@@ -633,14 +690,6 @@ function onPOSCustomerChange(custId) {
     }
 }
 
-function setPOSTier(tier, reRender = false) {
-    posPriceTier = tier || 'publico';
-    if (reRender) {
-        renderPOSCatalog();
-        renderPOSCart();
-    }
-}
-
 let _posDebounceTimer = null;
 function filterPOS() {
     clearTimeout(_posDebounceTimer);
@@ -648,6 +697,58 @@ function filterPOS() {
         posVisibleLimit = POS_DEFAULT_PAGE_SIZE;
         renderPOSCatalog();
     }, 120);
+}
+
+/**
+ * Soporte nativo de lector de códigos de barras / entrada rápida por Enter en el buscador del POS.
+ * Si el texto coincide exactamente con un SKU activo (o código de barras), o si hay un único resultado activo,
+ * agrega el producto al carrito de inmediato y limpia el campo para el siguiente escaneo.
+ */
+function handlePOSSearchKeydown(e) {
+    if (!e || e.key !== 'Enter') return;
+    const inp = e.target;
+    const raw = (inp && inp.value ? inp.value : '').trim();
+    if (!raw) return;
+
+    e.preventDefault();
+    const upper = raw.toUpperCase();
+    const lower = raw.toLowerCase();
+    const inv = (typeof NovaDB !== 'undefined' && NovaDB.getInventory) ? NovaDB.getInventory() : {};
+    const activeItems = Object.values(inv).filter(it => it && it.id && !it.inhabilitado && it.activo !== false);
+
+    // 1. Coincidencia exacta por SKU o barcode
+    let target = activeItems.find(it =>
+        String(it.id).toUpperCase() === upper ||
+        (it.barcode && String(it.barcode).toUpperCase() === upper)
+    );
+
+    // 2. Si no hay coincidencia exacta pero existe un único resultado activo para la búsqueda
+    if (!target) {
+        const prods = (typeof products !== 'undefined' && Array.isArray(products)) ? products : [];
+        const metaById = _buildProductMetaLookup(prods);
+        const matches = activeItems.filter(it => {
+            const meta = metaById[it.id] || {};
+            const name = (it.name || it.id || '').toLowerCase();
+            const model = (meta.model || '').toLowerCase();
+            return name.includes(lower) ||
+                String(it.id).toLowerCase().includes(lower) ||
+                (it.parentId && String(it.parentId).toLowerCase().includes(lower)) ||
+                (model && model.includes(lower));
+        });
+        if (matches.length === 1) {
+            target = matches[0];
+        }
+    }
+
+    if (target) {
+        addToPOSCart(target.id);
+        inp.value = '';
+        posVisibleLimit = POS_DEFAULT_PAGE_SIZE;
+        renderPOSCatalog();
+        inp.focus();
+    } else if (typeof showToast === 'function') {
+        showToast(`No se encontró un SKU único para "${raw}"`, 'info');
+    }
 }
 
 function _buildProductMetaLookup(prods) {
@@ -690,7 +791,7 @@ function renderPOSCatalog() {
     // para que POS e Inventario coincidan al 100% (mismos productos, nombres, costos, márgenes y stock)
     let displayList = [];
     Object.values(inv).forEach(invItem => {
-        if (!invItem || !invItem.id) return;
+        if (!invItem || !invItem.id || invItem.inhabilitado || invItem.activo === false) return;
         const cat = invItem.category || 'General';
         const matchesCategory = (posCurrentCategory === 'Todos') || (cat === posCurrentCategory);
         if (!matchesCategory) return;
@@ -854,6 +955,15 @@ function addToPOSCart(itemId) {
     const invItem = inv[itemId] || Object.values(inv).find(x => x && x.id && x.id.toLowerCase() === String(itemId).toLowerCase());
     const meta = _buildProductMetaLookup(prods)[itemId] || {};
 
+    if (invItem && (invItem.inhabilitado || invItem.activo === false)) {
+        showNovaAlert({
+            title: "Código Inhabilitado",
+            message: `El código <b>${invItem.id}</b> se encuentra inhabilitado y vacío para uso futuro. No puede facturarse en el Punto de Venta.`,
+            type: "warning"
+        });
+        return;
+    }
+
     let found = null;
     if (invItem) {
         found = {
@@ -916,19 +1026,25 @@ const WHOLESALE_MIN_QTY = 10;
 const WHOLESALE_UTILITY_PCT = 5;
 let posWholesaleOptOut = false;
 
-function isCategoryExcludedFromWholesale(category) {
-    const cat = String(category || '')
+const WHOLESALE_APPLIANCE_PREFIXES = /^(AIR|NEV|LVT|LAV|CAV|SEC|COC)/i;
+const WHOLESALE_APPLIANCE_NAME_RE = /^\s*(aire\s+acondicionado\b|nevera\b|cava\b|congelador\b|lavadora\b|secadora\b|cocina\b|horno\b|microondas\b)/i;
+
+function isProductExcludedFromWholesale(item) {
+    if (!item) return true;
+    const id = String(item.id || '').trim();
+    const name = String(item.name || '')
         .toLowerCase()
         .normalize('NFD')
         .replace(/[\u0300-\u036f]/g, '');
-    return (
-        cat.includes('aire acondicionado') ||
-        cat.includes('aires acondicionados') ||
-        cat.includes('nevera') ||
-        cat.includes('cava') ||
-        cat.includes('lavadora') ||
-        cat.includes('electrodom')
-    );
+    const cat = String(getPOSItemCategory(item) || '')
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '');
+
+    if (cat.includes('electrodom')) return true;
+    if (WHOLESALE_APPLIANCE_PREFIXES.test(id)) return true;
+    if (WHOLESALE_APPLIANCE_NAME_RE.test(name)) return true;
+    return false;
 }
 
 function getPOSItemCategory(item) {
@@ -941,7 +1057,7 @@ function getPOSItemCategory(item) {
 }
 
 function isItemEligibleForWholesale(item) {
-    return !isCategoryExcludedFromWholesale(getPOSItemCategory(item));
+    return !isProductExcludedFromWholesale(item);
 }
 
 function evaluatePOSWholesaleState(cart = posCart, settings = null) {
@@ -1078,6 +1194,21 @@ function changePOSQty(index, diff) {
     }
 }
 
+function setPOSItemSerial(index) {
+    const item = posCart[index];
+    if (!item) return;
+    const current = item.serial || '';
+    const entered = prompt(`Serial / Garantía para [${item.id}] ${item.name || ''}:`, current);
+    if (entered === null) return;
+    const clean = String(entered).trim().toUpperCase();
+    if (clean) {
+        item.serial = clean;
+    } else {
+        delete item.serial;
+    }
+    renderPOSCart();
+}
+
 function removePOSItem(index) {
     posCart.splice(index, 1);
     renderPOSCart();
@@ -1098,6 +1229,7 @@ function renderPOSCart() {
     if (badge) badge.innerText = posCart.reduce((sum, item) => sum + item.quantity, 0);
 
     if (posCart.length === 0) {
+        posWholesaleOptOut = false;
         container.innerHTML = `
             <div class="ticket-empty">
                 <svg viewBox="0 0 24 24" width="40" height="40" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -1108,16 +1240,19 @@ function renderPOSCart() {
                 <p style="font-size: 11px; margin-top: 4px;">Selecciona repuestos del catálogo o usa la tecla <b>F2</b> para buscar.</p>
             </div>`;
         renderPOSWholesaleBanner({ qualified: false, active: false });
-        updatePOSTotals(0, 0, 0);
+        updatePOSTotals(0, 0, 0, 0);
         return;
     }
 
     const settings = NovaDB.getSettings();
     const wholesaleState = evaluatePOSWholesaleState(posCart, settings);
+    let regularSubtotalUSD = 0;
     let totalUSD = 0;
     let html = '';
 
     posCart.forEach((item, idx) => {
+        const basePrices = calcularPreciosSegunAjustes(item.costoCompra, settings, item.porcentajeUtilidad, item.iva);
+        regularSubtotalUSD += basePrices.publicoUSD * item.quantity;
         const effectiveUtil = getPOSItemEffectiveUtility(item, wholesaleState.active);
         const precios = calcularPreciosSegunAjustes(item.costoCompra, settings, effectiveUtil, item.iva);
         const unitPrice = precios.publicoUSD;
@@ -1128,10 +1263,13 @@ function renderPOSCart() {
         html += `
             <div class="ticket-row">
                 <div class="ticket-row-top">
-                    <span class="ticket-item-name">[${item.id}] ${item.name}${isWhItem ? '<span class="ticket-wholesale-tag">Mayor 5%</span>' : ''}</span>
-                    <button class="ticket-item-del" onclick="removePOSItem(${idx})" title="Quitar ítem">
-                        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
-                    </button>
+                    <span class="ticket-item-name">[${_escHtml(item.id)}] ${_escHtml(item.name)}${isWhItem ? '<span class="ticket-wholesale-tag">Mayor 5%</span>' : ''}${item.serial ? `<span class="ticket-wholesale-tag" style="background:rgba(14,165,233,0.12); color:#0284c7; margin-left:4px;">S/N: ${_escHtml(item.serial)}</span>` : ''}</span>
+                    <div style="display:flex; align-items:center; gap:4px;">
+                        <button type="button" class="ticket-item-del" style="color:${item.serial ? '#0284c7' : '#64748b'}; font-size:10px; font-weight:700; width:auto; padding:0 5px;" onclick="setPOSItemSerial(${idx})" title="Registrar Serial / Garantía">S/N</button>
+                        <button class="ticket-item-del" onclick="removePOSItem(${idx})" title="Quitar ítem">
+                            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+                        </button>
+                    </div>
                 </div>
                 <div class="ticket-row-bottom">
                     <div class="ticket-qty-control">
@@ -1147,10 +1285,10 @@ function renderPOSCart() {
     container.innerHTML = html;
     renderPOSWholesaleBanner(wholesaleState);
     const totalBs = totalUSD * settings.tasaBCV;
-    updatePOSTotals(totalUSD, totalBs, posCart.length);
+    updatePOSTotals(totalUSD, totalBs, posCart.length, regularSubtotalUSD);
 }
 
-function updatePOSTotals(totalUSD, totalBs, itemCount) {
+function updatePOSTotals(totalUSD, totalBs, itemCount, regularSubtotalUSD = totalUSD) {
     const usdEl = document.getElementById('posTotalUSD');
     const bsEl = document.getElementById('posTotalBs');
     const subEl = document.getElementById('posSubtotalUSD');
@@ -1159,7 +1297,7 @@ function updatePOSTotals(totalUSD, totalBs, itemCount) {
 
     if (usdEl) usdEl.innerText = `$${totalUSD.toFixed(2)}`;
     if (bsEl) bsEl.innerText = `Bs. ${totalBs.toFixed(2)}`;
-    if (subEl) subEl.innerText = `$${totalUSD.toFixed(2)}`;
+    if (subEl) subEl.innerText = `$${(regularSubtotalUSD || totalUSD).toFixed(2)}`;
     if (btn) btn.disabled = (itemCount === 0);
     if (btnQuote) btnQuote.disabled = (itemCount === 0);
 
@@ -1251,6 +1389,7 @@ function holdPOSSale() {
             tipoPrecio: 'publico'
         });
         posCart = [];
+        posWholesaleOptOut = false;
         renderPOSCart();
         renderHeldSalesList();
         showNovaAlert({
@@ -1280,7 +1419,10 @@ function sendOrderToMaster() {
         const effectiveUtil = getPOSItemEffectiveUtility(item, wholesaleState.active);
         const p = calcularPreciosSegunAjustes(item.costoCompra, settings, effectiveUtil, item.iva);
         totalUSD += p.publicoUSD * item.quantity;
-        return Object.assign({}, item, { porcentajeUtilidad: effectiveUtil });
+        return Object.assign({}, item, {
+            originalUtilidad: item.originalUtilidad !== undefined ? item.originalUtilidad : item.porcentajeUtilidad,
+            porcentajeUtilidad: effectiveUtil
+        });
     });
     const totalBs = totalUSD * settings.tasaBCV;
 
@@ -1305,6 +1447,7 @@ function sendOrderToMaster() {
 
     // Limpiar carrito en la computadora de mostrador
     posCart = [];
+    posWholesaleOptOut = false;
     renderPOSCart();
 
     showNovaAlert({
@@ -1433,9 +1576,23 @@ function openHeldSalesModal() {
 function resumeHeldSale(holdId) {
     const resumed = NovaDB.releaseHeldSale(holdId);
     if (resumed) {
-        posCart = resumed.cart;
+        const inv = NovaDB.getInventory ? NovaDB.getInventory() : {};
+        posWholesaleOptOut = false;
+        const activeCart = (resumed.cart || []).filter(it => {
+            const live = it && it.id ? inv[it.id] : null;
+            return !(live && (live.inhabilitado || live.activo === false));
+        }).map(it => {
+            const copy = Object.assign({}, it);
+            if (copy.originalUtilidad !== undefined) {
+                copy.porcentajeUtilidad = copy.originalUtilidad;
+                delete copy.originalUtilidad;
+            } else if (inv[copy.id] && typeof inv[copy.id].porcentajeUtilidad === 'number') {
+                copy.porcentajeUtilidad = getEffectiveProductUtility(inv[copy.id]);
+            }
+            return copy;
+        });
+        posCart = activeCart;
         if (resumed.customer) posSelectedCustomer = resumed.customer;
-        if (resumed.tipoPrecio) setPOSTier(resumed.tipoPrecio);
         window._currentHeldSaleOrigin = resumed; // Guardar estación de origen (ej: VENTAS01)
         renderPOSCart();
         renderHeldSalesList();
@@ -1534,10 +1691,11 @@ function filterReprintSales() {
 
         if (!query) return true;
 
+        const normQ = _normPhoneOrRifQuery(query);
         const idMatch = (s.id || '').toLowerCase().includes(query);
         const nameMatch = (s.cliente?.nombre || '').toLowerCase().includes(query);
-        const rifMatch = (s.cliente?.rif || '').toLowerCase().includes(query);
-        const phoneMatch = (s.cliente?.telefono || '').toLowerCase().includes(query);
+        const rifMatch = _normPhoneOrRifQuery(s.cliente?.rif || '').includes(normQ);
+        const phoneMatch = _normPhoneOrRifQuery(s.cliente?.telefono || '').includes(normQ);
         return idMatch || nameMatch || rifMatch || phoneMatch;
     });
 
@@ -1618,13 +1776,13 @@ async function reprintLastSaleDirectly() {
     await reprintSaleDirectly(sales[0].id);
 }
 
-async function reprintSaleDirectly(saleId) {
-    if (!saleId) return;
+async function _findSaleLocalOrCloud(saleId) {
+    if (!saleId) return null;
     const sales = (typeof NovaDB !== 'undefined' && NovaDB.getSales) ? NovaDB.getSales() : [];
-    let sale = sales.find(s => s.id === saleId);
+    const localMatch = sales.find(s => s.id === saleId);
+    if (localMatch) return localMatch;
 
-    // Fallback a Supabase si no está en la memoria local
-    if (!sale && typeof NovaSupabase !== 'undefined' && NovaSupabase.getClient && NovaSupabase.getClient()) {
+    if (typeof NovaSupabase !== 'undefined' && NovaSupabase.getClient && NovaSupabase.getClient()) {
         try {
             const { data, error } = await NovaSupabase.getClient()
                 .from('ventas')
@@ -1632,7 +1790,8 @@ async function reprintSaleDirectly(saleId) {
                 .eq('id', saleId)
                 .maybeSingle();
             if (!error && data) {
-                sale = {
+                const mp = Array.isArray(data.metodos_pago) ? data.metodos_pago : [];
+                return {
                     id: data.id,
                     timestamp: Number(data.timestamp) || Date.now(),
                     fechaStr: data.fecha_str || '',
@@ -1640,24 +1799,31 @@ async function reprintSaleDirectly(saleId) {
                     cliente: data.cliente || { nombre: 'Cliente Mostrador', rif: 'V-00000000' },
                     items: Array.isArray(data.items) ? data.items : [],
                     tipoPrecio: data.tipo_precio || 'publico',
+                    modoMayor: mp.some(m => m && m.modoMayor === true),
                     tipoDocumento: data.tipo_documento || 'factura',
                     tasaBCV: parseFloat(data.tasa_bcv) || 0,
                     totalUSD: parseFloat(data.total_usd) || 0,
                     totalBs: parseFloat(data.total_bs) || 0,
-                    metodosPago: Array.isArray(data.metodos_pago) ? data.metodos_pago : [],
+                    metodosPago: mp,
                     vendedor: data.vendedor || 'Caja Principal',
                     cajero: data.cajero || 'MASTER'
                 };
             }
         } catch (e) {
-            console.warn('[reprintSaleDirectly] Error consultando Supabase:', e);
+            console.warn('[_findSaleLocalOrCloud] Error consultando Supabase:', e);
         }
     }
+    return null;
+}
+
+async function reprintSaleDirectly(saleId) {
+    if (!saleId) return;
+    const sale = await _findSaleLocalOrCloud(saleId);
 
     if (!sale) {
         showNovaAlert({
             title: "Comprobante no encontrado",
-            message: `No se encontró el comprobante <b>${saleId}</b> en la base de datos.`,
+            message: `No se encontró el comprobante <b>${_escHtml(saleId)}</b> en la base de datos.`,
             type: "warning"
         });
         return;
@@ -2008,6 +2174,7 @@ async function finalizeSale() {
             iva: itemIva,
             priceUSD: +unitUSD.toFixed(2),
             priceBs: +unitBs.toFixed(2),
+            ...(item.serial ? { serial: String(item.serial).trim().toUpperCase() } : {}),
             subtotalUSD: +subUSD.toFixed(2),
             subtotalBs: +subBs.toFixed(2)
         };
@@ -2021,7 +2188,13 @@ async function finalizeSale() {
 
     const isCredit = !isQuote && (payMethod === 'Crédito');
     const saleRecord = {
-        cliente: { nombre: custName, rif: custRif, telefono: custPhone, tipo: cust.tipo || 'cliente' },
+        cliente: {
+            nombre: custName,
+            rif: custRif,
+            telefono: custPhone,
+            direccion: cust.direccion || '',
+            tipo: cust.tipo || 'cliente'
+        },
         items: frozenItems,
         tipoPrecio: isUSD ? 'divisas' : 'publico',
         descuentoDivisas: isUSD,
@@ -2057,6 +2230,7 @@ async function finalizeSale() {
 
     // Limpiar carrito de mostrador y sincronizar vistas de catálogo e inventario
     posCart = [];
+    posWholesaleOptOut = false;
     renderPOSCart();
     renderPOSCatalog();
     if (typeof renderInventoryView === 'function') {
@@ -2154,39 +2328,7 @@ function _computeInvoiceIvaBreakdown(sale, settings, isUSD, tasa) {
  */
 async function openSaleInvoiceById(saleId) {
     if (!saleId) return;
-    const sales = (typeof NovaDB !== 'undefined' && NovaDB.getSales) ? NovaDB.getSales() : [];
-    let sale = sales.find(s => s.id === saleId);
-
-    // Si no está en caché local, consultar directamente la tabla 'ventas' en Supabase
-    if (!sale && typeof NovaSupabase !== 'undefined' && NovaSupabase.getClient && NovaSupabase.getClient()) {
-        try {
-            const { data, error } = await NovaSupabase.getClient()
-                .from('ventas')
-                .select('*')
-                .eq('id', saleId)
-                .maybeSingle();
-            if (!error && data) {
-                sale = {
-                    id: data.id,
-                    timestamp: Number(data.timestamp) || Date.now(),
-                    fechaStr: data.fecha_str || '',
-                    horaStr: data.hora_str || '',
-                    cliente: data.cliente || { nombre: 'Cliente Mostrador', rif: 'V-00000000' },
-                    items: Array.isArray(data.items) ? data.items : [],
-                    tipoPrecio: data.tipo_precio || 'publico',
-                    tipoDocumento: data.tipo_documento || 'factura',
-                    tasaBCV: parseFloat(data.tasa_bcv) || 0,
-                    totalUSD: parseFloat(data.total_usd) || 0,
-                    totalBs: parseFloat(data.total_bs) || 0,
-                    metodosPago: Array.isArray(data.metodos_pago) ? data.metodos_pago : [],
-                    vendedor: data.vendedor || 'Caja Principal',
-                    cajero: data.cajero || 'MASTER'
-                };
-            }
-        } catch (e) {
-            console.warn('[openSaleInvoiceById] Error consultando Supabase:', e);
-        }
-    }
+    let sale = await _findSaleLocalOrCloud(saleId);
 
     // Fallback a caché temporal del reporte (ej. registros demostrativos cuando aún no hay ventas reales)
     if (!sale && window._reportSalesCache && window._reportSalesCache[saleId]) {
@@ -2196,7 +2338,7 @@ async function openSaleInvoiceById(saleId) {
     if (!sale) {
         showNovaAlert({
             title: "Comprobante No Encontrado",
-            message: `No se encontró el registro del documento <b>${saleId}</b> en la base de datos.`,
+            message: `No se encontró el registro del documento <b>${_escHtml(saleId)}</b> en la base de datos.`,
             type: "warning"
         });
         return;
@@ -2274,10 +2416,11 @@ async function generateInvoiceDocument(sale) {
         const PAD = 16 * SCALE;
         const FONT_MONO = "'Courier New', Consolas, 'Lucida Console', Monaco, monospace";
 
-        // Estimación dinámica de altura (ajusta espacio extra para IVA en factura y Tasa BCV)
+        // Estimación dinámica de altura (ajusta espacio extra para IVA, Mayorista y Tasa BCV)
         const extraFacturaH = isFactura ? (ivaData && ivaData.exento > 0.005 ? 54 : 38) : (isPresupuesto ? -18 : 0);
         const extraTasaH = (!isUSD) ? 22 : 0;
-        const estimatedH = Math.ceil((415 + extraFacturaH + extraTasaH + ((sale.items ? sale.items.length : 0) * 38) + (PAD * 2)) * SCALE);
+        const extraMayorH = sale.modoMayor ? 18 : 0;
+        const estimatedH = Math.ceil((415 + extraFacturaH + extraTasaH + extraMayorH + ((sale.items ? sale.items.length : 0) * 38) + (PAD * 2)) * SCALE);
         canvas.width = WIDTH;
         canvas.height = estimatedH;
 
@@ -2365,6 +2508,12 @@ async function generateInvoiceDocument(sale) {
             ctx.fillText(`TASA BCV: Bs. ${tasa.toFixed(2)}`, PAD, curY);
             curY += 16 * SCALE;
         }
+        if (sale.modoMayor) {
+            ctx.font = `bold ${10.5 * SCALE}px ${FONT_MONO}`;
+            ctx.textAlign = 'left';
+            ctx.fillText("MODALIDAD: VENTA AL MAYOR (5%)", PAD, curY);
+            curY += 15 * SCALE;
+        }
         curY += 2 * SCALE;
 
         // 4. LÍNEA DISCONTINUA & LISTA DE PRODUCTOS (MONEDA SEGÚN PAGO)
@@ -2403,6 +2552,12 @@ async function generateInvoiceDocument(sale) {
                         ctx.textAlign = 'right';
                         ctx.fillText(`Bs. ${hp.lineTotalBs.toFixed(2)}`, WIDTH - PAD, curY);
                     }
+                }
+                if (it.serial) {
+                    curY += 13 * SCALE;
+                    ctx.textAlign = 'left';
+                    ctx.font = `bold ${9.5 * SCALE}px ${FONT_MONO}`;
+                    ctx.fillText(`S/N: ${String(it.serial).toUpperCase().substring(0, 28)}`, PAD, curY);
                 }
                 curY += 18 * SCALE;
             });
@@ -2596,6 +2751,7 @@ function buildThermal58mmHTML(sale) {
             itemsHtml += `
                 <div class="item-block">
                     <div class="item-name">${_escThermal((it.name || it.id || '').toUpperCase())}</div>
+                    ${it.serial ? `<div class="row-wrap" style="font-size:7pt; margin-bottom:0.4mm;">S/N: ${_escThermal(String(it.serial).toUpperCase())}</div>` : ''}
                     <div class="item-calc">
                         <span class="nowrap">${leftCalc}</span>
                         <span class="nowrap">${rightTotal}</span>
@@ -2767,6 +2923,7 @@ function buildThermal58mmHTML(sale) {
             <span class="nowrap">${_escThermal(sale.horaStr || '')}</span>
         </div>
         ${!isUSD ? `<div class="row"><span>TASA BCV:</span><span class="nowrap">Bs. ${tasa.toFixed(2)}</span></div>` : ''}
+        ${sale.modoMayor ? `<div class="row"><span>MODALIDAD:</span><span class="nowrap">VENTA AL MAYOR (5%)</span></div>` : ''}
 
         <hr class="divider">
 
@@ -2857,6 +3014,17 @@ function printThermalReceipt(sale) {
     }
 }
 
+function _getFallbackDocumentDataUrl() {
+    let docUrl = window._lastGeneratedDocUrl;
+    if (!docUrl) {
+        const fbCanvas = document.getElementById('invoiceDocCanvasFallback');
+        if (fbCanvas) {
+            try { docUrl = fbCanvas.toDataURL('image/png'); } catch (e) { console.warn('[_getFallbackDocumentDataUrl]', e); }
+        }
+    }
+    return docUrl || '';
+}
+
 function printCurrentDocument() {
     // Priorizar impresión vectorial nativa 58mm (alta nitidez en impresora térmica Jaltech POS-58)
     if (window._lastGeneratedSale) {
@@ -2865,13 +3033,7 @@ function printCurrentDocument() {
     }
 
     // Fallback a imagen solo si no existe el objeto de venta
-    let docUrl = window._lastGeneratedDocUrl;
-    if (!docUrl) {
-        const fbCanvas = document.getElementById('invoiceDocCanvasFallback');
-        if (fbCanvas) {
-            try { docUrl = fbCanvas.toDataURL('image/png'); } catch (e) { }
-        }
-    }
+    const docUrl = _getFallbackDocumentDataUrl();
     if (!docUrl) {
         window.print();
         return;
@@ -2927,13 +3089,7 @@ function printTestReceipt58mm() {
 }
 
 function downloadCurrentDocument() {
-    let docUrl = window._lastGeneratedDocUrl;
-    if (!docUrl) {
-        const fbCanvas = document.getElementById('invoiceDocCanvasFallback');
-        if (fbCanvas) {
-            try { docUrl = fbCanvas.toDataURL('image/png'); } catch (e) { }
-        }
-    }
+    const docUrl = _getFallbackDocumentDataUrl();
     if (!docUrl) return;
     const a = document.createElement('a');
     a.href = docUrl;
@@ -2954,7 +3110,7 @@ function renderInventoryView() {
     let outOfStockCount = 0;
     let totalStockValuationUSD = 0;
 
-    const list = Object.values(inv);
+    const list = Object.values(inv).filter(it => it && !it.inhabilitado && it.activo !== false);
     totalItems = list.length;
 
     list.forEach(item => {
@@ -2980,8 +3136,15 @@ function renderInventoryView() {
 }
 
 function getProductCost(code, prods, invItem) {
+    if (invItem && (invItem.inhabilitado || invItem.activo === false)) {
+        return 0;
+    }
     if (invItem && typeof invItem.costoCompra === 'number' && invItem.costoCompra > 0) {
         return invItem.costoCompra;
+    }
+    const inv = (typeof NovaDB !== 'undefined' && NovaDB.getInventory) ? NovaDB.getInventory() : null;
+    if (inv && inv[code] && (inv[code].inhabilitado || inv[code].activo === false)) {
+        return 0;
     }
     if (prods && Array.isArray(prods)) {
         for (let p of prods) {
@@ -2992,7 +3155,6 @@ function getProductCost(code, prods, invItem) {
             }
         }
     }
-    const inv = (typeof NovaDB !== 'undefined' && NovaDB.getInventory) ? NovaDB.getInventory() : null;
     if (inv && inv[code] && typeof inv[code].costoCompra === 'number') {
         return inv[code].costoCompra;
     }
@@ -3044,19 +3206,20 @@ function renderInventoryTable() {
     }
 
     let filtered = Object.values(inv).filter(item => {
-        const matchQ = !query || item.id.toLowerCase().includes(query) || item.name.toLowerCase().includes(query);
+        const isDisabled = !!(item.inhabilitado || item.activo === false);
+        const matchQ = !query || item.id.toLowerCase().includes(query) || (item.name || '').toLowerCase().includes(query);
         const matchCat = (catFilter === 'Todos') || (item.category === catFilter);
 
         let matchStat = true;
-        if (statusFilter === 'optimal') matchStat = item.stock > item.stockMinimo;
-        else if (statusFilter === 'low') matchStat = item.stock > 0 && item.stock <= item.stockMinimo;
-        else if (statusFilter === 'out') matchStat = item.stock === 0;
+        if (statusFilter === 'optimal') matchStat = !isDisabled && item.stock > item.stockMinimo;
+        else if (statusFilter === 'low') matchStat = !isDisabled && item.stock > 0 && item.stock <= item.stockMinimo;
+        else if (statusFilter === 'out') matchStat = !isDisabled && item.stock === 0;
 
         return matchQ && matchCat && matchStat;
     });
 
     if (filtered.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="9" style="text-align:center; padding:30px; color:var(--text-muted);">No se encontraron repuestos en el inventario con los criterios seleccionados.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; padding:30px; color:var(--text-muted);">No se encontraron repuestos en el inventario con los criterios seleccionados.</td></tr>`;
         if (footerEl) footerEl.innerHTML = `<span class="pos-footer-info">Mostrando <b>0</b> de <b>0</b> repuestos</span>`;
         return;
     }
@@ -3067,23 +3230,28 @@ function renderInventoryTable() {
 
     let html = '';
     toShow.forEach(item => {
-        const cost = (typeof item.costoCompra === 'number' && item.costoCompra > 0) ? item.costoCompra : (catalogCostMap[item.id] || 0);
-        const effUtil = getEffectiveProductUtility(item);
-        const offerActive = isProductOfferActive(item);
-        const precios = calcularPreciosSegunAjustes(cost, settings, effUtil, item.iva);
-
+        const isDisabled = !!(item.inhabilitado || item.activo === false);
+        const cost = isDisabled ? 0 : ((typeof item.costoCompra === 'number' && item.costoCompra > 0) ? item.costoCompra : (catalogCostMap[item.id] || 0));
+        const effUtil = isDisabled ? 0 : getEffectiveProductUtility(item);
+        const offerActive = !isDisabled && isProductOfferActive(item);
+        const precios = isDisabled ? { novaClientesUSD: 0, publicoBs: 0, publicoUSD: 0 } : calcularPreciosSegunAjustes(cost, settings, effUtil, item.iva);
         let statusBadge = '<span class="status-badge status-optimal">● Óptimo</span>';
-        if (item.stock === 0) statusBadge = '<span class="status-badge status-out">● Agotado</span>';
+        if (isDisabled) statusBadge = '<span class="status-badge" style="background:#f1f5f9; color:#475569; border:1px solid #cbd5e1;">● Inhabilitado</span>';
+        else if (item.stock === 0) statusBadge = '<span class="status-badge status-out">● Agotado</span>';
         else if (item.stock <= item.stockMinimo) statusBadge = '<span class="status-badge status-low">● Stock Bajo</span>';
 
-        const descPreview = item.descripcionDetallada
+        const descPreview = (!isDisabled && item.descripcionDetallada)
             ? `<div style="font-size:11px; color:var(--text-muted); margin-top:2px; max-width:250px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${item.descripcionDetallada.replace(/"/g, '&quot;')}">${item.descripcionDetallada}</div>`
             : '';
 
+        const nameHtml = isDisabled
+            ? `<div style="font-weight:600; font-style:italic; color:#64748b; max-width:260px;">(Código vacío / Inhabilitado)</div>`
+            : `<div style="font-weight:700; max-width:260px; line-height:1.25;">${item.name}</div>${descPreview}`;
+
         html += `
             <tr>
-                <td><span class="code-badge">${item.id}</span></td>
-                <td><div style="font-weight:700; max-width:260px; line-height:1.25;">${item.name}</div>${descPreview}</td>
+                <td onclick="openEditProductModal('${item.id}')" style="cursor:pointer;" title="Clic para modificar producto"><span class="code-badge">${item.id}</span></td>
+                <td onclick="openEditProductModal('${item.id}')" style="cursor:pointer;" title="Clic para modificar producto">${nameHtml}</td>
                 <td><span style="font-size:12px; color:var(--text-muted);">${item.category || 'General'}</span></td>
                 <td>
                     <div style="display:flex; align-items:center; gap:6px;">
@@ -3099,17 +3267,6 @@ function renderInventoryTable() {
                     <span style="font-weight:800; font-size:13.5px; color:var(--text-main);">${item.stock}</span>
                 </td>
                 <td>${statusBadge}</td>
-                <td style="text-align:right;">
-                    <div style="display:flex; align-items:center; justify-content:flex-end; gap:4px; flex-wrap:nowrap;">
-                        <button class="ticket-btn-sm" onclick="openEditProductModal('${item.id}')" title="Modificar descripción, costo, utilidad e IVA" style="color:var(--primary); font-weight:700; padding:3px 7px; display:inline-flex; align-items:center; gap:3px; font-size:11.5px; white-space:nowrap;">
-                            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg>
-                            Editar
-                        </button>
-                        <button class="ticket-btn-sm" onclick="confirmDeleteProduct('${item.id}')" style="color:var(--danger); padding:3px 6px; font-size:11.5px;" title="Eliminar del catálogo">
-                            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
-                        </button>
-                    </div>
-                </td>
             </tr>`;
     });
 
@@ -3155,17 +3312,6 @@ function renderInventoryTable() {
     }
 }
 
-function quickStockAdjust(itemId, diff) {
-    const current = NovaDB.getStock(itemId);
-    const newQty = Math.max(0, current + diff);
-    NovaDB.setStock(itemId, newQty, "Ajuste rápido en tabla");
-    renderInventoryView();
-}
-
-function promptUpdateCost(itemId) {
-    openEditProductModal(itemId);
-}
-
 function openEditProductModal(productId) {
     const inv = NovaDB.getInventory();
     const prods = (typeof products !== 'undefined' && Array.isArray(products)) ? products : [];
@@ -3197,6 +3343,13 @@ function openEditProductModal(productId) {
     document.getElementById('editProdId').value = productId;
     const badgeCode = document.getElementById('editProdCodeBadge');
     if (badgeCode) badgeCode.innerText = productId;
+    const curStock = parseInt(item.stock) || 0;
+    const stockBadge = document.getElementById('editProdStockBadge');
+    if (stockBadge) {
+        stockBadge.innerText = `Stock: ${curStock} und.`;
+        stockBadge.style.background = curStock > 0 ? '#dcfce7' : '#fee2e2';
+        stockBadge.style.color = curStock > 0 ? '#166534' : '#991b1b';
+    }
     syncAllCategoryDropdowns();
     const selCat = document.getElementById('editProdCategory');
     if (selCat) {
@@ -3227,6 +3380,11 @@ function openEditProductModal(productId) {
 
     const inpResp = document.getElementById('editProdResponsable');
     if (inpResp) inpResp.value = '';
+
+    // Estado de Inhabilitación del Código
+    const disabledChk = document.getElementById('editProdDisabled');
+    if (disabledChk) disabledChk.checked = !!(item.inhabilitado || item.activo === false);
+    toggleEditProdDisabledState(false);
 
     // Poblar campos de Oferta Temporal Individual
     const offerChk = document.getElementById('editProdOfferActive');
@@ -3363,8 +3521,59 @@ function calculateEditProductPrice() {
     return _computeAndRenderProductPricePreview('edit', 'editProdCosto', 'editProdUtilidad', 'editProdIva');
 }
 
+function toggleEditProdDisabledState(clearFields = true) {
+    const chk = document.getElementById('editProdDisabled');
+    const badge = document.getElementById('editProdDisabledBadge');
+    const notice = document.getElementById('editProdDisabledNotice');
+    const isDisabled = !!(chk && chk.checked);
+
+    if (badge) {
+        badge.innerText = isDisabled ? 'Inhabilitado (Vacío)' : 'Activo';
+        badge.style.background = isDisabled ? '#fed7aa' : '#e2e8f0';
+        badge.style.color = isDisabled ? '#9a3412' : '#64748b';
+    }
+    if (notice) notice.style.display = isDisabled ? 'block' : 'none';
+
+    const fieldIds = ['editProdName', 'editProdDetailedDesc', 'editProdCategory', 'editProdCosto', 'editProdUtilidad', 'editProdIva', 'editProdOfferActive'];
+    fieldIds.forEach(fid => {
+        const el = document.getElementById(fid);
+        if (el) el.disabled = isDisabled;
+    });
+
+    if (isDisabled && clearFields) {
+        if (document.getElementById('editProdName')) document.getElementById('editProdName').value = '';
+        if (document.getElementById('editProdDetailedDesc')) document.getElementById('editProdDetailedDesc').value = '';
+        if (document.getElementById('editProdCosto')) document.getElementById('editProdCosto').value = '0.00';
+        if (document.getElementById('editProdUtilidad')) document.getElementById('editProdUtilidad').value = '0';
+        const offerChk = document.getElementById('editProdOfferActive');
+        if (offerChk && offerChk.checked) {
+            offerChk.checked = false;
+            if (typeof toggleEditProdOfferFields === 'function') toggleEditProdOfferFields();
+        }
+        calculateEditProductPrice();
+    } else if (!isDisabled && clearFields) {
+        const utilInp = document.getElementById('editProdUtilidad');
+        if (utilInp && (parseFloat(utilInp.value) || 0) === 0) {
+            const s = (typeof NovaDB !== 'undefined' && NovaDB.getSettings) ? NovaDB.getSettings() : {};
+            const defUtil = s.porcentajeUtilidad ? (s.porcentajeUtilidad >= 1 ? Math.round((s.porcentajeUtilidad - 1) * 1000) / 10 : Math.round(s.porcentajeUtilidad * 1000) / 10) : 30;
+            utilInp.value = defUtil;
+            calculateEditProductPrice();
+        }
+    }
+}
+
+function deleteEditedProductFromModal() {
+    const id = document.getElementById('editProdId')?.value;
+    if (!id) return;
+    closeModal('editProductModal');
+    if (typeof confirmDeleteProduct === 'function') {
+        confirmDeleteProduct(id);
+    }
+}
+
 function saveEditedProduct() {
     const id = document.getElementById('editProdId').value;
+    const isDisabled = !!document.getElementById('editProdDisabled')?.checked;
     const name = document.getElementById('editProdName').value.trim();
     const category = document.getElementById('editProdCategory')?.value || undefined;
     const descripcionDetallada = (document.getElementById('editProdDetailedDesc')?.value || '').trim();
@@ -3373,7 +3582,7 @@ function saveEditedProduct() {
     const iva = Math.max(0, parseFloat(document.getElementById('editProdIva').value) || 0);
     const responsable = (document.getElementById('editProdResponsable')?.value || '').trim();
 
-    if (!id || !name) {
+    if (!id || (!isDisabled && !name)) {
         showNovaAlert({
             title: "Datos Requeridos",
             message: "La descripción del producto no puede estar vacía.",
@@ -3389,6 +3598,25 @@ function saveEditedProduct() {
             type: "warning"
         });
         document.getElementById('editProdResponsable')?.focus();
+        return;
+    }
+
+    if (isDisabled) {
+        NovaDB.updateProduct(id, {
+            inhabilitado: true,
+            usuario: responsable,
+            motivo: 'Código inhabilitado y vaciado para uso futuro'
+        }, responsable);
+
+        closeModal('editProductModal');
+        renderInventoryView();
+        renderPOSCatalog();
+
+        showNovaAlert({
+            title: "Código Inhabilitado",
+            message: `El código <b>${id}</b> quedó totalmente vacío e inhabilitado por <b>${responsable}</b>. Ya no se filtrará en el Punto de Venta y podrás reutilizarlo en el futuro.`,
+            type: "success"
+        });
         return;
     }
 
@@ -3416,6 +3644,7 @@ function saveEditedProduct() {
     }
 
     NovaDB.updateProduct(id, {
+        inhabilitado: false,
         name,
         category,
         descripcionDetallada,
@@ -3442,12 +3671,19 @@ function saveEditedProduct() {
 // ==========================================
 // AJUSTE GLOBAL DE PRECIOS POR CATEGORÍA Y GESTIÓN DE CATEGORÍAS
 // ==========================================
-function _getAllCategoriesList() {
-    const base = ['Refrigeración', 'Aires Acondicionados', 'Lavadoras', 'Licuadoras', 'Motores', 'Capacitores', 'Protectores', 'Químicos', 'Herramientas', 'General'];
-    let custom = [];
+function _readCustomCategories() {
     try {
-        custom = JSON.parse(localStorage.getItem('nova_erp_custom_categories') || '[]');
-    } catch (e) {}
+        const raw = JSON.parse(localStorage.getItem('nova_erp_custom_categories') || '[]');
+        return Array.isArray(raw) ? raw : [];
+    } catch (e) {
+        console.warn('[_readCustomCategories] Error leyendo categorías:', e);
+        return [];
+    }
+}
+
+function _getAllCategoriesList() {
+    const base = ['Refrigeración', 'Aires Acondicionados', 'Lavadoras', 'Licuadoras', 'Motores', 'Capacitores', 'Protectores', 'Químicos', 'Herramientas', 'Bombas de Agua', 'Eléctrico', 'Neveras / Cavas', 'Automotriz', 'General'];
+    const custom = _readCustomCategories();
     const inv = (typeof NovaDB !== 'undefined' && NovaDB.getInventory) ? NovaDB.getInventory() : {};
     const set = new Set([...base, ...custom]);
     Object.values(inv).forEach(it => {
@@ -3585,7 +3821,7 @@ function updateBulkOfferPreview() {
     const inv = NovaDB.getInventory();
     const prods = (typeof products !== 'undefined' && Array.isArray(products)) ? products : [];
     const settings = NovaDB.getSettings();
-    const items = Object.values(inv).filter(it => (it.category || 'General') === cat);
+    const items = Object.values(inv).filter(it => it && !it.inhabilitado && it.activo !== false && (it.category || 'General') === cat);
     if (items.length === 0) {
         box.innerHTML = `No hay productos en la categoría <b>${cat}</b>.`;
         return;
@@ -3630,7 +3866,7 @@ function applyBulkCategoryOffer() {
     }
 
     const inv = NovaDB.getInventory();
-    const items = Object.values(inv).filter(it => (it.category || 'General') === cat);
+    const items = Object.values(inv).filter(it => it && !it.inhabilitado && it.activo !== false && (it.category || 'General') === cat);
     let count = 0;
     items.forEach(item => {
         NovaDB.updateProduct(item.id, {
@@ -3661,7 +3897,7 @@ function clearBulkCategoryOffer() {
     const cat = document.getElementById('bulkOfferCategory')?.value;
     if (!cat) return;
     const inv = NovaDB.getInventory();
-    const items = Object.values(inv).filter(it => (it.category || 'General') === cat && it.oferta);
+    const items = Object.values(inv).filter(it => it && !it.inhabilitado && it.activo !== false && (it.category || 'General') === cat && it.oferta);
     items.forEach(item => {
         NovaDB.updateProduct(item.id, { oferta: null, motivo: `Fin manual de oferta en ${cat}` });
     });
@@ -3685,7 +3921,7 @@ function updateBulkPricePreview() {
     const inv = NovaDB.getInventory();
     const prods = (typeof products !== 'undefined' && Array.isArray(products)) ? products : [];
     const settings = NovaDB.getSettings();
-    const items = Object.values(inv).filter(it => (it.category || 'General') === cat);
+    const items = Object.values(inv).filter(it => it && !it.inhabilitado && it.activo !== false && (it.category || 'General') === cat);
 
     if (items.length === 0) {
         box.innerHTML = `No hay productos registrados en la categoría <b>${cat}</b>.`;
@@ -3736,7 +3972,7 @@ function applyBulkCategoryPriceAdjustment() {
     const inv = NovaDB.getInventory();
     const prods = (typeof products !== 'undefined' && Array.isArray(products)) ? products : [];
     const settings = NovaDB.getSettings();
-    const items = Object.values(inv).filter(it => (it.category || 'General') === cat);
+    const items = Object.values(inv).filter(it => it && !it.inhabilitado && it.activo !== false && (it.category || 'General') === cat);
     if (items.length === 0) return;
 
     let updatedCount = 0;
@@ -3802,8 +4038,7 @@ function addCustomCategory() {
     const name = (inp?.value || '').trim();
     if (!name) return;
 
-    let custom = [];
-    try { custom = JSON.parse(localStorage.getItem('nova_erp_custom_categories') || '[]'); } catch (e) {}
+    const custom = _readCustomCategories();
     if (!custom.includes(name)) {
         custom.push(name);
         localStorage.setItem('nova_erp_custom_categories', JSON.stringify(custom));
@@ -3834,8 +4069,7 @@ function renameCategoryGlobal(oldName) {
         });
     }
 
-    let custom = [];
-    try { custom = JSON.parse(localStorage.getItem('nova_erp_custom_categories') || '[]'); } catch (e) {}
+    let custom = _readCustomCategories();
     custom = custom.filter(c => c !== oldName);
     if (!custom.includes(trimmed)) custom.push(trimmed);
     localStorage.setItem('nova_erp_custom_categories', JSON.stringify(custom));
@@ -3867,11 +4101,17 @@ function confirmDeleteProduct(itemId) {
 let _creatingProductFromPurchase = false;
 
 function openAddNewProductFromPurchase() {
-    _creatingProductFromPurchase = true;
-    openAddNewProductModal();
+    openAddNewProductModal(true);
 }
 
-function openAddNewProductModal() {
+function closeAddNewProductModal() {
+    _creatingProductFromPurchase = false;
+    closeModal('addNewProductModal');
+}
+
+function openAddNewProductModal(fromPurchase = false) {
+    _creatingProductFromPurchase = (fromPurchase === true);
+    if (typeof syncAllCategoryDropdowns === 'function') syncAllCategoryDropdowns();
     const settings = (typeof NovaDB !== 'undefined' && NovaDB.getSettings) ? NovaDB.getSettings() : {};
     const defaultUtil = settings.porcentajeUtilidad
         ? (settings.porcentajeUtilidad >= 1 ? Math.round((settings.porcentajeUtilidad - 1) * 1000) / 10 : settings.porcentajeUtilidad * 100)
@@ -3886,6 +4126,7 @@ function openAddNewProductModal() {
     const inpCosto = document.getElementById('newProdCosto');
     const inpUtil = document.getElementById('newProdUtilidad');
     const inpIva = document.getElementById('newProdIva');
+    const inpStockMin = document.getElementById('newProdStockMin');
 
     if (inpId) inpId.value = '';
     if (inpName) inpName.value = '';
@@ -3893,6 +4134,7 @@ function openAddNewProductModal() {
     if (inpCosto) inpCosto.value = '';
     if (inpUtil) inpUtil.value = defaultUtil;
     if (inpIva) inpIva.value = defaultIva;
+    if (inpStockMin) inpStockMin.value = '3';
 
     calculateNewProductPrice();
     openModal('addNewProductModal');
@@ -3904,8 +4146,8 @@ function calculateNewProductPrice() {
 }
 
 function submitNewProduct() {
-    const id = document.getElementById('newProdId').value.trim().toUpperCase();
-    const name = document.getElementById('newProdName').value.trim();
+    const rawId = (document.getElementById('newProdId')?.value || '').trim();
+    const name = (document.getElementById('newProdName')?.value || '').trim();
     const descripcionDetallada = (document.getElementById('newProdDetailedDesc')?.value || '').trim();
     const category = document.getElementById('newProdCategory').value;
     const costoCompra = Math.max(0, parseFloat(document.getElementById('newProdCosto').value) || 0);
@@ -3915,7 +4157,7 @@ function submitNewProduct() {
     const stockMinimo = parseInt(document.getElementById('newProdStockMin')?.value) || 3;
     const ubicacion = 'Almacén Central';
 
-    if (!id || !name) {
+    if (!rawId || !name) {
         showNovaAlert({
             title: "Campos Requeridos",
             message: "El código SKU y la descripción del producto son obligatorios.",
@@ -3924,10 +4166,50 @@ function submitNewProduct() {
         return;
     }
 
+    if (/[a-z]/.test(rawId)) {
+        showNovaAlert({
+            title: "Minúsculas No Permitidas",
+            message: "Todos los códigos SKU deben escribirse obligatoriamente en <b>MAYÚSCULAS</b> (ej: <code>MOT045</code> o <code>VFV-001</code>).",
+            type: "warning"
+        });
+        document.getElementById('newProdId')?.focus();
+        return;
+    }
+
+    const isSkuValid = (typeof NovaDB !== 'undefined' && NovaDB.isValidSku)
+        ? NovaDB.isValidSku(rawId, true)
+        : /^[A-Z]{3}-?\d{3}$/.test(rawId);
+
+    if (!isSkuValid) {
+        showNovaAlert({
+            title: "Formato de SKU Inválido",
+            message: `El código <b>${rawId}</b> no cumple la regla de SKUs: debe tener <b>3 letras mayúsculas + 3 números</b> (con guion opcional entre ambos, ej: <code>MOT045</code> o <code>VFV-001</code>).`,
+            type: "warning"
+        });
+        document.getElementById('newProdId')?.focus();
+        return;
+    }
+
+    const id = rawId;
+    const inv = (typeof NovaDB !== 'undefined' && NovaDB.getInventory) ? NovaDB.getInventory() : {};
+    const existingInvItem = inv[id] || Object.values(inv).find(x => x && x.id && x.id.toUpperCase() === id);
+    if (existingInvItem) {
+        const isDis = !!(existingInvItem.inhabilitado || existingInvItem.activo === false);
+        showNovaAlert({
+            title: "Código SKU Ya Existente",
+            message: isDis
+                ? `El código <b>${id}</b> ya existe como <b>inhabilitado/vacío</b> en el inventario. Búscalo en <b>Inventario → Editar</b> para reutilizarlo en lugar de crearlo nuevamente.`
+                : `El código <b>${id}</b> ya está asignado a "<b>${existingInvItem.name || id}</b>". No es posible sobrescribir un código existente desde aquí.`,
+            type: "warning"
+        });
+        document.getElementById('newProdId')?.focus();
+        return;
+    }
+
     const calc = calculateNewProductPrice();
     const precioFinalUSD = calc.precioFinalUSD;
 
-    NovaDB.addNewProduct({
+    const created = NovaDB.addNewProduct({
         id,
         name,
         descripcionDetallada,
@@ -3940,6 +4222,14 @@ function submitNewProduct() {
         stockMinimo,
         ubicacion
     });
+    if (!created) {
+        showNovaAlert({
+            title: "No se Pudo Registrar",
+            message: `El código <b>${id}</b> ya existe o no cumple las reglas de formato.`,
+            type: "warning"
+        });
+        return;
+    }
     closeModal('addNewProductModal');
 
     // Limpiar campos
@@ -3951,6 +4241,7 @@ function submitNewProduct() {
     renderInventoryView();
     renderPOSCatalog();
 
+    let focusPurchaseTarget = null;
     if (_creatingProductFromPurchase) {
         _creatingProductFromPurchase = false;
         const purSelId = document.getElementById('purSelectedProductId');
@@ -3964,17 +4255,17 @@ function submitNewProduct() {
         if (purCost) purCost.value = costoCompra > 0 ? costoCompra.toFixed(2) : '';
         if (purQty) {
             purQty.value = 1;
-            setTimeout(() => {
-                if (costoCompra > 0) purQty.focus();
-                else if (purCost) purCost.focus();
-            }, 80);
+            focusPurchaseTarget = costoCompra > 0 ? purQty : purCost;
         }
     }
 
     showNovaAlert({
         title: "Producto Guardado",
-        message: `El repuesto <b>[${id}] ${name}</b> fue registrado con éxito.<br>Precio final de venta: <b>$${precioFinalUSD.toFixed(2)} USD</b>.`,
-        type: "success"
+        message: `El repuesto <b>[${_escHtml(id)}] ${_escHtml(name)}</b> fue registrado con éxito.<br>Precio final de venta: <b>$${precioFinalUSD.toFixed(2)} USD</b>.`,
+        type: "success",
+        onConfirm: () => {
+            if (focusPurchaseTarget) setTimeout(() => focusPurchaseTarget.focus(), 50);
+        }
     });
 }
 
@@ -3988,13 +4279,16 @@ let stockInCurrentMatches = [];
 function getAllCatalogProducts() {
     const inv = (typeof NovaDB !== 'undefined' && NovaDB.getInventory) ? NovaDB.getInventory() : {};
     const prods = (typeof products !== 'undefined' && Array.isArray(products)) ? products : [];
-    const stdSkuRegex = /^[A-Z]{3}\d{3}$/;
+    const checkSku = (s) => (typeof NovaDB !== 'undefined' && NovaDB.isValidSku)
+        ? NovaDB.isValidSku(s)
+        : /^[A-Z]{3}-?\d{3}$/.test(String(s || '').trim());
 
     const map = new Map();
     for (const key in inv) {
-        const up = key.trim().toUpperCase();
-        if (!stdSkuRegex.test(up)) continue;
+        const up = key.trim();
+        if (!checkSku(up)) continue;
         const item = inv[key];
+        if (!item || item.inhabilitado || item.activo === false) continue;
         const cost = getProductCost(key, prods, item);
         map.set(up, {
             id: key,
@@ -4007,8 +4301,8 @@ function getAllCatalogProducts() {
     for (const p of prods) {
         if (p.variants && Array.isArray(p.variants) && p.variants.length > 0) {
             for (const v of p.variants) {
-                const up = String(v.id || '').trim().toUpperCase();
-                if (!stdSkuRegex.test(up) || map.has(up)) continue;
+                const up = String(v.id || '').trim();
+                if (!checkSku(up) || map.has(up) || (inv[v.id] && (inv[v.id].inhabilitado || inv[v.id].activo === false))) continue;
                 map.set(up, {
                     id: v.id,
                     name: v.name || p.name || 'Sin descripción',
@@ -4018,8 +4312,8 @@ function getAllCatalogProducts() {
                 });
             }
         } else {
-            const up = String(p.id || '').trim().toUpperCase();
-            if (!stdSkuRegex.test(up) || map.has(up)) continue;
+            const up = String(p.id || '').trim();
+            if (!checkSku(up) || map.has(up) || (inv[p.id] && (inv[p.id].inhabilitado || inv[p.id].activo === false))) continue;
             const cost = getProductCost(p.id, prods, null);
             map.set(up, {
                 id: p.id,
@@ -4048,132 +4342,128 @@ function getMatchingStockProducts(term, mode = 'code') {
     }
 }
 
-let stockBatchMode = 'in'; // 'in' = cargar existencias | 'out' = reportar merma / dañado
+let stockBatchMode = 'in'; // 'in' = sumar (+) | 'out' = restar / merma (-) | 'set' = fijar stock exacto (=)
 
 function _configureStockBatchModalUI(mode) {
-    stockBatchMode = mode;
+    stockBatchMode = (mode === 'out' || mode === 'set') ? mode : 'in';
     const titleEl = document.getElementById('loadStockModalTitle');
     const subEl = document.getElementById('loadStockModalSubtitle');
     const chipsEl = document.getElementById('stockInReasonChips');
     const reasonEl = document.getElementById('stockInReason');
     const colQtyEl = document.getElementById('stockInColHeaderQty');
+    const qtyInput = document.getElementById('stockInQuantity');
     const submitBtn = document.getElementById('btnSubmitStockIn');
     const submitTxt = document.getElementById('btnSubmitStockInText');
 
-    if (mode === 'out') {
-        if (titleEl) titleEl.textContent = 'Reportar Merma, Producto Dañado o Baja';
-        if (subEl) subEl.textContent = 'Descuenta del inventario productos dañados de fábrica, mermas o fugas con justificativo y responsable';
-        if (reasonEl) reasonEl.placeholder = 'Ej: Producto vino dañado de proveedor, fuga de gas, dañado en almacén...';
-        if (chipsEl) {
-            chipsEl.innerHTML = `
-                <button type="button" class="stock-reason-chip" onclick="setStockInReasonPreset('Producto vino dañado de proveedor')">📦 Vino Dañado</button>
-                <button type="button" class="stock-reason-chip" onclick="setStockInReasonPreset('Dañado en almacén / manipulación')">⚠️ Dañado en Almacén</button>
-                <button type="button" class="stock-reason-chip" onclick="setStockInReasonPreset('Fuga de gas / Merma')">💨 Fuga / Merma</button>
-                <button type="button" class="stock-reason-chip" onclick="setStockInReasonPreset('Autoconsumo en taller')">🔧 Autoconsumo</button>
-            `;
-        }
-        if (colQtyEl) colQtyEl.textContent = 'Baja (-)';
+    if (titleEl) titleEl.textContent = 'Ajuste de Existencias';
+    if (subEl) subEl.textContent = 'Carga, descuenta o fija existencias del inventario con justificativo y responsable';
+    if (reasonEl) reasonEl.placeholder = 'Ej: Conteo físico, reingreso, ajuste a 0, producto dañado, merma...';
+
+    // Mantener todas las tarjetas de motivo de ambos modales anteriores siempre visibles con iconos SVG
+    if (chipsEl) {
+        chipsEl.innerHTML = `
+            <button type="button" class="stock-reason-chip" style="display:inline-flex; align-items:center; gap:5px;" onclick="setStockInReasonPreset('Ajuste Conteo Físico')"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"></path><rect x="9" y="3" width="6" height="4" rx="1"></rect></svg> Conteo Físico</button>
+            <button type="button" class="stock-reason-chip" style="display:inline-flex; align-items:center; gap:5px;" onclick="setStockInReasonPreset('Reingreso / Devolución')"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg> Reingreso</button>
+            <button type="button" class="stock-reason-chip" style="display:inline-flex; align-items:center; gap:5px;" onclick="setStockInReasonPreset('Producto vino dañado de proveedor')"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path></svg> Vino Dañado</button>
+            <button type="button" class="stock-reason-chip" style="display:inline-flex; align-items:center; gap:5px;" onclick="setStockInReasonPreset('Dañado en almacén / manipulación')"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line></svg> Dañado en Almacén</button>
+            <button type="button" class="stock-reason-chip" style="display:inline-flex; align-items:center; gap:5px;" onclick="setStockInReasonPreset('Fuga de gas / Merma')"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><path d="M9.59 4.59A2 2 0 1 1 11 8H2m10.59 11.41A2 2 0 1 0 14 16H2m15.73-8.27A2.5 2.5 0 1 1 19.5 12H2"></path></svg> Fuga / Merma</button>
+            <button type="button" class="stock-reason-chip" style="display:inline-flex; align-items:center; gap:5px;" onclick="setStockInReasonPreset('Autoconsumo en taller')"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"></path></svg> Autoconsumo</button>
+        `;
+    }
+
+    // Resaltar botón de modo activo
+    const btnIn = document.getElementById('stockModeBtnIn');
+    const btnOut = document.getElementById('stockModeBtnOut');
+    const btnSet = document.getElementById('stockModeBtnSet');
+    [
+        { el: btnIn, active: stockBatchMode === 'in', bg: '#eff6ff', color: '#1d4ed8', border: '#93c5fd' },
+        { el: btnOut, active: stockBatchMode === 'out', bg: '#fef2f2', color: '#b91c1c', border: '#fca5a5' },
+        { el: btnSet, active: stockBatchMode === 'set', bg: '#fef3c7', color: '#b45309', border: '#fcd34d' }
+    ].forEach(cfg => {
+        if (!cfg.el) return;
+        cfg.el.style.background = cfg.active ? cfg.bg : '#ffffff';
+        cfg.el.style.color = cfg.active ? cfg.color : '#475569';
+        cfg.el.style.borderColor = cfg.active ? cfg.border : '#cbd5e1';
+    });
+
+    if (qtyInput) {
+        qtyInput.min = stockBatchMode === 'set' ? '0' : '1';
+        if (stockBatchMode === 'set' && (!qtyInput.value || parseInt(qtyInput.value) < 0)) qtyInput.value = '0';
+        else if (stockBatchMode !== 'set' && (!qtyInput.value || parseInt(qtyInput.value) <= 0)) qtyInput.value = '1';
+    }
+
+    if (stockBatchMode === 'out') {
+        if (colQtyEl) colQtyEl.textContent = 'Restar (-)';
         if (submitBtn) {
             submitBtn.style.background = '#b91c1c';
             submitBtn.style.borderColor = '#b91c1c';
         }
-        if (submitTxt) submitTxt.textContent = 'Confirmar Baja / Merma';
-    } else {
-        if (titleEl) titleEl.textContent = 'Cargar Existencias al Inventario';
-        if (subEl) subEl.textContent = 'Añade unidades a los repuestos del catálogo con justificativo y responsable';
-        if (reasonEl) reasonEl.placeholder = 'Ej: Conteo físico, reingreso de mercancía, garantía...';
-        if (chipsEl) {
-            chipsEl.innerHTML = `
-                <button type="button" class="stock-reason-chip" onclick="setStockInReasonPreset('Ajuste Conteo Físico')">📋 Conteo Físico</button>
-                <button type="button" class="stock-reason-chip" onclick="setStockInReasonPreset('Reingreso / Devolución')">🔄 Reingreso</button>
-            `;
+        if (submitTxt) submitTxt.textContent = 'Confirmar Baja / Descuento';
+    } else if (stockBatchMode === 'set') {
+        if (colQtyEl) colQtyEl.textContent = 'Nuevo Stock (=)';
+        if (submitBtn) {
+            submitBtn.style.background = '#b45309';
+            submitBtn.style.borderColor = '#b45309';
         }
-        if (colQtyEl) colQtyEl.textContent = 'Cargar (+)';
+        if (submitTxt) submitTxt.textContent = 'Confirmar Stock Exacto';
+    } else {
+        if (colQtyEl) colQtyEl.textContent = 'Sumar (+)';
         if (submitBtn) {
             submitBtn.style.background = '';
             submitBtn.style.borderColor = '';
         }
-        if (submitTxt) submitTxt.textContent = 'Confirmar Carga de Existencias';
+        if (submitTxt) submitTxt.textContent = 'Confirmar Ajuste de Existencias';
     }
+}
+
+function setStockBatchMode(mode) {
+    _configureStockBatchModalUI(mode);
+    renderStockInItemsTable();
+}
+
+function openStockAdjustModal(mode = 'in') {
+    if (typeof NovaUsers !== 'undefined' && !NovaUsers.hasPermission('canManageInventory')) {
+        showNovaAlert({
+            title: "Acceso Denegado",
+            message: "Solo usuarios con permisos administrativos pueden ajustar existencias del almacén.",
+            type: "warning"
+        });
+        return;
+    }
+
+    _configureStockBatchModalUI(mode);
+    stockInBatchItems = [];
+    stockInDropdownActiveIndex = -1;
+    stockInCurrentMatches = [];
+
+    const respInput = document.getElementById('stockInResponsible');
+    if (respInput) respInput.value = '';
+    const reasonInput = document.getElementById('stockInReason');
+    if (reasonInput) reasonInput.value = '';
+    const codeInput = document.getElementById('stockInCodeInput');
+    if (codeInput) codeInput.value = '';
+    const descInput = document.getElementById('stockInDescInput');
+    if (descInput) descInput.value = '';
+    const hidId = document.getElementById('stockInSelectedProductId');
+    if (hidId) hidId.value = '';
+    const qtyInput = document.getElementById('stockInQuantity');
+    if (qtyInput) qtyInput.value = (mode === 'set') ? '0' : '1';
+
+    closeStockInDropdown();
+    renderStockInItemsTable();
+    openModal('loadStockModal');
+
+    setTimeout(() => {
+        if (codeInput) codeInput.focus();
+    }, 150);
 }
 
 function openStockInModal() {
-    if (typeof NovaUsers !== 'undefined' && !NovaUsers.hasPermission('canManageInventory')) {
-        showNovaAlert({
-            title: "Acceso Denegado",
-            message: "Solo usuarios con permisos administrativos pueden cargar existencias al almacén.",
-            type: "warning"
-        });
-        return;
-    }
-
-    _configureStockBatchModalUI('in');
-    stockInBatchItems = [];
-    stockInDropdownActiveIndex = -1;
-    stockInCurrentMatches = [];
-
-    // Pre-llenar responsable vacío para obligar a indicar la persona
-    const respInput = document.getElementById('stockInResponsible');
-    if (respInput) respInput.value = '';
-
-    // Limpiar justificativo
-    const reasonInput = document.getElementById('stockInReason');
-    if (reasonInput) reasonInput.value = '';
-
-    // Limpiar campos de selección
-    const codeInput = document.getElementById('stockInCodeInput');
-    if (codeInput) codeInput.value = '';
-    const descInput = document.getElementById('stockInDescInput');
-    if (descInput) descInput.value = '';
-    const hidId = document.getElementById('stockInSelectedProductId');
-    if (hidId) hidId.value = '';
-    const qtyInput = document.getElementById('stockInQuantity');
-    if (qtyInput) qtyInput.value = '1';
-
-    closeStockInDropdown();
-    renderStockInItemsTable();
-    openModal('loadStockModal');
-
-    setTimeout(() => {
-        if (codeInput) codeInput.focus();
-    }, 150);
+    openStockAdjustModal('in');
 }
 
 function openStockOutModal() {
-    if (typeof NovaUsers !== 'undefined' && !NovaUsers.hasPermission('canManageInventory')) {
-        showNovaAlert({
-            title: "Acceso Denegado",
-            message: "Solo usuarios con permisos administrativos pueden reportar mermas o bajas de almacén.",
-            type: "warning"
-        });
-        return;
-    }
-
-    _configureStockBatchModalUI('out');
-    stockInBatchItems = [];
-    stockInDropdownActiveIndex = -1;
-    stockInCurrentMatches = [];
-
-    const respInput = document.getElementById('stockInResponsible');
-    if (respInput) respInput.value = '';
-    const reasonInput = document.getElementById('stockInReason');
-    if (reasonInput) reasonInput.value = '';
-    const codeInput = document.getElementById('stockInCodeInput');
-    if (codeInput) codeInput.value = '';
-    const descInput = document.getElementById('stockInDescInput');
-    if (descInput) descInput.value = '';
-    const hidId = document.getElementById('stockInSelectedProductId');
-    if (hidId) hidId.value = '';
-    const qtyInput = document.getElementById('stockInQuantity');
-    if (qtyInput) qtyInput.value = '1';
-
-    closeStockInDropdown();
-    renderStockInItemsTable();
-    openModal('loadStockModal');
-
-    setTimeout(() => {
-        if (codeInput) codeInput.focus();
-    }, 150);
+    openStockAdjustModal('out');
 }
 
 function setStockInReasonPreset(text) {
@@ -4457,10 +4747,13 @@ function addSelectedProductToStockInList() {
 
     const qtyInput = document.getElementById('stockInQuantity');
     const qty = parseInt(qtyInput ? qtyInput.value : 1);
-    if (isNaN(qty) || qty <= 0) {
+    const minValid = (stockBatchMode === 'set') ? 0 : 1;
+    if (isNaN(qty) || qty < minValid) {
         showNovaAlert({
             title: "Cantidad Inválida",
-            message: "La cantidad a cargar debe ser un número entero mayor a cero.",
+            message: stockBatchMode === 'set'
+                ? "El stock exacto debe ser un número entero mayor o igual a 0."
+                : "La cantidad debe ser un número entero mayor a cero.",
             type: "warning"
         });
         if (qtyInput) qtyInput.focus();
@@ -4571,7 +4864,7 @@ function renderStockInItemsTable() {
                 <td style="text-align:center;">
                     <div style="display:flex; align-items:center; justify-content:center; gap:4px;">
                         <button type="button" class="ticket-btn-sm" onclick="updateStockInItemQty('${item.id}', -1)" style="font-weight:800; width:24px; height:24px; padding:0;">-</button>
-                        <input type="number" min="1" step="1" value="${item.qtyToAdd}" onchange="setStockInItemQtyDirect('${item.id}', this.value)" style="width:52px; text-align:center; font-weight:800; font-size:13px; padding:2px 4px; border:1px solid #cbd5e1; border-radius:4px;">
+                        <input type="number" min="${stockBatchMode === 'set' ? 0 : 1}" step="1" value="${item.qtyToAdd}" onchange="setStockInItemQtyDirect('${item.id}', this.value)" style="width:52px; text-align:center; font-weight:800; font-size:13px; padding:2px 4px; border:1px solid #cbd5e1; border-radius:4px;">
                         <button type="button" class="ticket-btn-sm" onclick="updateStockInItemQty('${item.id}', 1)" style="font-weight:800; width:24px; height:24px; padding:0;">+</button>
                     </div>
                 </td>
@@ -4595,7 +4888,8 @@ function renderStockInItemsTable() {
 function updateStockInItemQty(id, diff) {
     const item = stockInBatchItems.find(i => i.id === id);
     if (item) {
-        item.qtyToAdd = Math.max(1, item.qtyToAdd + diff);
+        const minQty = stockBatchMode === 'set' ? 0 : 1;
+        item.qtyToAdd = Math.max(minQty, item.qtyToAdd + diff);
         renderStockInItemsTable();
     }
 }
@@ -4604,7 +4898,8 @@ function setStockInItemQtyDirect(id, val) {
     const item = stockInBatchItems.find(i => i.id === id);
     if (item) {
         const qty = parseInt(val);
-        item.qtyToAdd = (!isNaN(qty) && qty > 0) ? qty : 1;
+        const minQty = stockBatchMode === 'set' ? 0 : 1;
+        item.qtyToAdd = (!isNaN(qty) && qty >= minQty) ? qty : minQty;
         renderStockInItemsTable();
     }
 }
@@ -4659,10 +4954,15 @@ function submitStockInBatch() {
     let totalUnits = 0;
     let totalValuation = 0;
 
-    // Aplicar entrada o baja/merma a cada producto
+    // Aplicar entrada, baja/merma o stock exacto a cada producto
     stockInBatchItems.forEach(item => {
         if (stockBatchMode === 'out') {
             NovaDB.deductStock(item.id, item.qtyToAdd, `Merma / Baja: ${reason}`, responsible);
+        } else if (stockBatchMode === 'set') {
+            const lowerReason = reason.toLowerCase();
+            const isLoss = /merma|dañad|fuga|autoconsumo|pérdida|perdida/.test(lowerReason);
+            const tipo = (item.qtyToAdd === 0 && !isLoss) ? 'ajuste_cero' : '';
+            NovaDB.setStock(item.id, item.qtyToAdd, reason, responsible, tipo);
         } else {
             NovaDB.addStock(item.id, item.qtyToAdd, reason, responsible);
         }
@@ -4673,6 +4973,9 @@ function submitStockInBatch() {
     // Actualizar interfaz
     renderInventoryView();
     if (typeof renderPOSCatalog === 'function') renderPOSCatalog();
+    if (typeof currentView !== 'undefined' && currentView === 'dashboard' && typeof renderDashboardView === 'function') {
+        renderDashboardView();
+    }
 
     closeModal('loadStockModal');
 
@@ -4680,10 +4983,14 @@ function submitStockInBatch() {
     const totalValuationBs = totalValuation * (settings.tasaBCV || 917.78);
 
     showNovaAlert({
-        title: stockBatchMode === 'out' ? "Merma / Baja Registrada" : "Existencias Cargadas con Éxito",
+        title: stockBatchMode === 'out'
+            ? "Merma / Baja Registrada"
+            : (stockBatchMode === 'set' ? "Stock Exacto Ajustado" : "Existencias Cargadas con Éxito"),
         message: stockBatchMode === 'out'
             ? `Se han descontado correctamente <b>${totalUnits} unidad(es)</b> en <b>${totalProds} repuesto(s)</b> por concepto de merma/baja y quedó asentado en el reporte de Mermas y Kardex.<br><div style="margin-top:8px; font-size:12px; color:var(--text-muted); background:#fef2f2; padding:8px 12px; border-radius:6px; border:1px solid #fecaca; line-height:1.4;"><b>Motivo:</b> ${reason}<br><b>Responsable:</b> ${responsible}<br><b>Impacto de Costo:</b> $${totalValuation.toFixed(2)} USD (Bs. ${totalValuationBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})</div>`
-            : `Se han ingresado correctamente <b>${totalUnits} unidades</b> distribuidas en <b>${totalProds} repuesto(s)</b> al inventario.<br><div style="margin-top:8px; font-size:12px; color:var(--text-muted); background:#f8fafc; padding:8px 12px; border-radius:6px; border:1px solid #e2e8f0; line-height:1.4;"><b>Motivo:</b> ${reason}<br><b>Responsable:</b> ${responsible}<br><b>Valorización Ingreso:</b> $${totalValuation.toFixed(2)} USD (Bs. ${totalValuationBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})</div>`,
+            : (stockBatchMode === 'set'
+                ? `Se ha fijado el stock exacto de <b>${totalProds} repuesto(s)</b> en el inventario.<br><div style="margin-top:8px; font-size:12px; color:var(--text-muted); background:#fffbeb; padding:8px 12px; border-radius:6px; border:1px solid #fde68a; line-height:1.4;"><b>Motivo:</b> ${reason}<br><b>Responsable:</b> ${responsible}</div>`
+                : `Se han ingresado correctamente <b>${totalUnits} unidades</b> distribuidas en <b>${totalProds} repuesto(s)</b> al inventario.<br><div style="margin-top:8px; font-size:12px; color:var(--text-muted); background:#f8fafc; padding:8px 12px; border-radius:6px; border:1px solid #e2e8f0; line-height:1.4;"><b>Motivo:</b> ${reason}<br><b>Responsable:</b> ${responsible}<br><b>Valorización Ingreso:</b> $${totalValuation.toFixed(2)} USD (Bs. ${totalValuationBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})</div>`),
         type: "success"
     });
 
@@ -4691,8 +4998,11 @@ function submitStockInBatch() {
 }
 
 // Exportar globalmente
+window.openStockAdjustModal = openStockAdjustModal;
+window.setStockBatchMode = setStockBatchMode;
 window.openStockInModal = openStockInModal;
 window.openStockOutModal = openStockOutModal;
+window.deleteEditedProductFromModal = deleteEditedProductFromModal;
 window.setStockInReasonPreset = setStockInReasonPreset;
 window.onStockInCodeInput = onStockInCodeInput;
 window.onStockInCodeKeyDown = onStockInCodeKeyDown;
@@ -5164,12 +5474,15 @@ function renderCashSalesTable(shiftSales) {
 
         const textStyle = isVoid ? 'text-decoration: line-through; opacity: 0.65;' : '';
 
+        const refCode = s.referencia || (Array.isArray(s.metodosPago) && s.metodosPago[0] && (s.metodosPago[0].referencia || s.metodosPago[0].ref)) || '';
+        const refBadge = refCode ? `<div style="font-size:10px; color:#64748b; margin-top:2px;">Ref: <b>${_escHtml(refCode)}</b></div>` : '';
+
         rowsHtml += `
             <tr style="${isVoid ? 'background:#fffafa;' : ''}">
-                <td style="padding: 7px 10px;"><span class="code-badge" style="font-weight:800; font-size:11px;">${s.id}</span></td>
-                <td style="padding: 7px 10px; font-size:12px; color:var(--text-muted);">${s.horaStr || ''}</td>
-                <td style="padding: 7px 10px; font-size:12px; font-weight:700; color:var(--text-main);"><span style="${textStyle}">${custName}</span></td>
-                <td style="padding: 7px 10px;"><span style="font-size:11px; font-weight:700; padding:2px 7px; border-radius:4px; ${payBadgeStyle}">${payBadge}</span></td>
+                <td style="padding: 7px 10px;"><span class="code-badge" style="font-weight:800; font-size:11px;">${_escHtml(s.id)}</span></td>
+                <td style="padding: 7px 10px; font-size:12px; color:var(--text-muted);">${_escHtml(s.horaStr || '')}</td>
+                <td style="padding: 7px 10px; font-size:12px; font-weight:700; color:var(--text-main);"><span style="${textStyle}">${_escHtml(custName)}</span></td>
+                <td style="padding: 7px 10px;"><span style="font-size:11px; font-weight:700; padding:2px 7px; border-radius:4px; ${payBadgeStyle}">${_escHtml(payBadge)}</span>${refBadge}</td>
                 <td style="padding: 7px 10px; font-weight:800; color:#0f172a; font-size:12.5px; ${textStyle}">$${totalUSD}</td>
                 <td style="padding: 7px 10px; font-weight:700; color:#475569; font-size:12px; ${textStyle}">Bs. ${totalBs}</td>
                 <td style="padding: 7px 10px;">${statusHtml}</td>
@@ -5593,6 +5906,7 @@ function onExchangeReturnedProductSearch(query, showSuggestionsOnFocus = false) 
     const matches = [];
     Object.keys(inv).forEach(key => {
         const p = inv[key];
+        if (!p || p.inhabilitado || p.activo === false) return;
         const idMatch = (p.id || '').toLowerCase().includes(term);
         const nameMatch = (p.name || '').toLowerCase().includes(term);
         if (idMatch || nameMatch) {
@@ -5611,13 +5925,15 @@ function onExchangeReturnedProductSearch(query, showSuggestionsOnFocus = false) 
         const stock = parseInt(p.stock) || 0;
         const prices = calcularPreciosSegunAjustes(p.costoCompra, settings, getEffectiveProductUtility(p), p.iva);
         const priceUSD = prices.publicoUSD;
+        const rawName = p.name || p.id || '';
+        const safeJsName = _escHtml(rawName.replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
         html += `
             <div style="padding:8px 12px; border-bottom:1px solid #f1f5f9; cursor:pointer; display:flex; justify-content:space-between; align-items:center;"
                  onmouseover="this.style.background='#fff7ed'" onmouseout="this.style.background='#ffffff'"
-                 onclick="selectExchangeReturnedProduct('${p.id}', '${(p.name || p.id).replace(/'/g, "\\'")}', ${priceUSD}, ${stock})">
+                 onclick="selectExchangeReturnedProduct('${_escHtml(p.id)}', '${safeJsName}', ${priceUSD}, ${stock})">
                 <div>
-                    <span class="code-badge" style="font-size:10.5px;">${p.id}</span>
-                    <b style="font-size:12px; margin-left:6px; color:#0f172a;">${p.name}</b>
+                    <span class="code-badge" style="font-size:10.5px;">${_escHtml(p.id)}</span>
+                    <b style="font-size:12px; margin-left:6px; color:#0f172a;">${_escHtml(rawName)}</b>
                     <span style="display:block; font-size:10.5px; color:#64748b;">Stock actual: <b>${stock}</b> unid(s)</span>
                 </div>
                 <div style="text-align:right;">
@@ -5676,6 +5992,7 @@ function onExchangeNewProductSearch(query) {
     const matches = [];
     Object.keys(inv).forEach(key => {
         const p = inv[key];
+        if (!p || p.inhabilitado || p.activo === false) return;
         const idMatch = (p.id || '').toLowerCase().includes(term);
         const nameMatch = (p.name || '').toLowerCase().includes(term);
         if (idMatch || nameMatch) {
@@ -5694,13 +6011,15 @@ function onExchangeNewProductSearch(query) {
         const stock = parseInt(p.stock) || 0;
         const prices = calcularPreciosSegunAjustes(p.costoCompra, settings, getEffectiveProductUtility(p), p.iva);
         const priceUSD = prices.publicoUSD;
+        const rawName = p.name || p.id || '';
+        const safeJsName = _escHtml(rawName.replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
         html += `
             <div style="padding:8px 12px; border-bottom:1px solid #f1f5f9; cursor:pointer; display:flex; justify-content:space-between; align-items:center;"
                  onmouseover="this.style.background='#f8fafc'" onmouseout="this.style.background='#ffffff'"
-                 onclick="selectExchangeNewProduct('${p.id}', '${p.name.replace(/'/g, "\\'")}', ${priceUSD}, ${stock})">
+                 onclick="selectExchangeNewProduct('${_escHtml(p.id)}', '${safeJsName}', ${priceUSD}, ${stock})">
                 <div>
-                    <span class="code-badge" style="font-size:10.5px;">${p.id}</span>
-                    <b style="font-size:12px; margin-left:6px; color:#0f172a;">${p.name}</b>
+                    <span class="code-badge" style="font-size:10.5px;">${_escHtml(p.id)}</span>
+                    <b style="font-size:12px; margin-left:6px; color:#0f172a;">${_escHtml(rawName)}</b>
                     <span style="display:block; font-size:10.5px; color:#64748b;">Stock disponible: <b>${stock}</b> unid(s)</span>
                 </div>
                 <div style="text-align:right;">
@@ -5862,28 +6181,6 @@ function submitProductExchange() {
     });
 }
 
-// Stubs para compatibilidad de gastos / egresos
-function openAddExpenseModal() {
-    openModal('addExpenseModal');
-}
-
-function submitNewExpense() {
-    const concepto = document.getElementById('expConcepto')?.value.trim();
-    const categoria = document.getElementById('expCategoria')?.value;
-    const monto = parseFloat(document.getElementById('expMonto')?.value) || 0;
-    const metodo = document.getElementById('expMetodo')?.value || 'Efectivo USD';
-
-    if (!concepto || monto <= 0) {
-        showNovaAlert({ title: "Datos Incompletos", message: "Ingrese el concepto y un monto válido para el gasto.", type: "warning" });
-        return;
-    }
-
-    NovaDB.addExpense({ concepto, categoria, montoUSD: monto, metodoPago: metodo });
-    closeModal('addExpenseModal');
-    renderCashView();
-    showNovaAlert({ title: "Egreso Registrado", message: `Se registró el egreso con éxito.`, type: "success" });
-}
-
 function openCashReconciliationModal() {
     const active = NovaDB.getActiveShift();
     if (!active) return;
@@ -5974,6 +6271,58 @@ function openCashReconciliationModal() {
                         </tr>
                     </tfoot>
                 </table>`;
+
+            // Detalle de conciliación de referencias electrónicas (Pago Móvil / Zelle / Transferencia / Punto)
+            const electronicRefs = [];
+            sales.forEach(s => {
+                const ref = s.referencia || (Array.isArray(s.metodosPago) && s.metodosPago[0] && (s.metodosPago[0].referencia || s.metodosPago[0].ref)) || '';
+                const metodo = (Array.isArray(s.metodosPago) && s.metodosPago[0] && (s.metodosPago[0].metodo || s.metodosPago[0])) || '';
+                const banco = s.banco || (Array.isArray(s.metodosPago) && s.metodosPago[0] && s.metodosPago[0].banco) || '';
+                if (ref || !String(metodo).toLowerCase().includes('efectivo')) {
+                    const u = parseFloat(s.totalUSD) || 0;
+                    const b = (parseFloat(s.totalBs) && !isNaN(s.totalBs)) ? parseFloat(s.totalBs) : (u * bcvRate);
+                    electronicRefs.push({
+                        id: s.id,
+                        metodo: metodo || 'Electrónico',
+                        banco: banco || '—',
+                        ref: ref || 'Sin Ref.',
+                        usd: u,
+                        bs: b
+                    });
+                }
+            });
+
+            if (electronicRefs.length > 0) {
+                tableHtml += `
+                    <div style="margin-top:12px; border-top:1px solid var(--border-color); padding-top:10px;">
+                        <div style="font-size:11px; font-weight:800; color:var(--text-muted); text-transform:uppercase; margin-bottom:6px;">
+                            Conciliación de Referencias (Pago Móvil / Zelle / Punto / Transf.)
+                        </div>
+                        <div style="max-height:150px; overflow-y:auto;">
+                            <table style="width:100%; border-collapse:collapse; font-size:11.5px;">
+                                <thead>
+                                    <tr style="background:#f8fafc; border-bottom:1px solid var(--border-color); color:var(--text-muted); text-align:left;">
+                                        <th style="padding:5px 8px;">Factura</th>
+                                        <th style="padding:5px 8px;">Método / Banco</th>
+                                        <th style="padding:5px 8px;">Referencia</th>
+                                        <th style="padding:5px 8px; text-align:right;">Monto</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    ${electronicRefs.map(r => `
+                                        <tr style="border-bottom:1px solid #f1f5f9;">
+                                            <td style="padding:5px 8px; font-weight:700;">${_escHtml(r.id)}</td>
+                                            <td style="padding:5px 8px;">${_escHtml(r.metodo)} <span style="color:var(--text-muted);">(${_escHtml(r.banco)})</span></td>
+                                            <td style="padding:5px 8px; font-family:monospace; font-weight:700; color:#0369a1;">${_escHtml(r.ref)}</td>
+                                            <td style="padding:5px 8px; text-align:right; font-weight:700;">$${r.usd.toFixed(2)} <span style="color:var(--text-muted); font-size:10px;">(Bs. ${r.bs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})</span></td>
+                                        </tr>
+                                    `).join('')}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>`;
+            }
+
             bankContainer.innerHTML = tableHtml;
         }
     }
@@ -6113,6 +6462,23 @@ function getShiftClosingReportData(shiftOrId) {
         });
     }
 
+    // Respaldo histórico: si las ventas detalladas ya no están en caché local, usar el resumen guardado en el cierre
+    let totalVentasCount = activeSales.length;
+    if (activeSales.length === 0 && (parseFloat(shift.totalVentasUSD) || 0) > 0) {
+        totalCobradoUSD = parseFloat(shift.totalVentasUSD) || 0;
+        totalCobradoBs = parseFloat(shift.totalVentasBs) || (totalCobradoUSD * (parseFloat(shift.tasaBCV) || bcvRate));
+        totalVentasCount = Array.isArray(shift.ventasIds) ? shift.ventasIds.length : 0;
+        if (shift.totalesPorMetodo && typeof shift.totalesPorMetodo === 'object') {
+            Object.entries(shift.totalesPorMetodo).forEach(([mName, mData]) => {
+                if (methodTotals[mName] && mData && typeof mData === 'object') {
+                    methodTotals[mName].count = parseInt(mData.count) || 0;
+                    methodTotals[mName].totalUSD = parseFloat(mData.totalUSD) || 0;
+                    methodTotals[mName].totalBs = parseFloat(mData.totalBs) || 0;
+                }
+            });
+        }
+    }
+
     const modalInpUSD = document.getElementById('recCountedUSD');
     const modalInpBs = document.getElementById('recCountedBs');
     const modalNextUSD = document.getElementById('recNextShiftUSD');
@@ -6140,7 +6506,7 @@ function getShiftClosingReportData(shiftOrId) {
         summary: {
             totalCobradoUSD,
             totalCobradoBs,
-            totalVentasCount: activeSales.length,
+            totalVentasCount,
             conteoFisicoUSD,
             conteoFisicoBs,
             montoInicialSiguienteUSD
@@ -6732,35 +7098,94 @@ function openClosedShiftSuccessModal(closedShift) {
     openModal('closedShiftSuccessModal');
 }
 
-function openShiftHistoryModal() {
+function setShiftHistoryRange(preset) {
+    const fromEl = document.getElementById('shiftHistFrom');
+    const toEl = document.getElementById('shiftHistTo');
+    const now = new Date();
+    const toIso = (d) => d.toISOString().slice(0, 10);
+
+    if (preset === 'month') {
+        const first = new Date(now.getFullYear(), now.getMonth(), 1);
+        if (fromEl) fromEl.value = toIso(first);
+        if (toEl) toEl.value = toIso(now);
+    } else if (preset === '90d') {
+        const past = new Date(now.getTime() - 90 * 24 * 60 * 60 * 1000);
+        if (fromEl) fromEl.value = toIso(past);
+        if (toEl) toEl.value = toIso(now);
+    } else {
+        if (fromEl) fromEl.value = '';
+        if (toEl) toEl.value = '';
+    }
+    renderShiftHistoryTable();
+}
+
+function renderShiftHistoryTable() {
     const shifts = (typeof NovaDB !== 'undefined' && NovaDB.getCashShifts) ? NovaDB.getCashShifts() : [];
     const container = document.getElementById('shiftHistoryTableContainer');
+    const summaryBar = document.getElementById('shiftHistorySummaryBar');
     if (!container) return;
 
-    if (shifts.length === 0) {
+    const search = (document.getElementById('shiftHistSearch')?.value || '').trim().toLowerCase();
+    const fromStr = document.getElementById('shiftHistFrom')?.value || '';
+    const toStr = document.getElementById('shiftHistTo')?.value || '';
+    const fromTs = fromStr ? new Date(fromStr + 'T00:00:00').getTime() : null;
+    const toTs = toStr ? new Date(toStr + 'T23:59:59').getTime() : null;
+    const settings = (typeof NovaDB !== 'undefined' && NovaDB.getSettings) ? NovaDB.getSettings() : { tasaBCV: 917.78 };
+    const defaultBcv = parseFloat(settings.tasaBCV) || 917.78;
+
+    const filtered = shifts.filter(s => {
+        if (!s) return false;
+        const userStr = (s.usuario || 'MASTER').toLowerCase();
+        const idStr = String(s.id || '').toLowerCase();
+        if (search && !idStr.includes(search) && !userStr.includes(search)) return false;
+        if (fromTs || toTs) {
+            const refDate = s.fechaCierre || s.fechaApertura;
+            const ts = refDate ? new Date(refDate).getTime() : 0;
+            if (fromTs && (!ts || ts < fromTs)) return false;
+            if (toTs && (!ts || ts > toTs)) return false;
+        }
+        return true;
+    });
+
+    let sumOps = 0;
+    let sumUSD = 0;
+    let sumBs = 0;
+
+    if (filtered.length === 0) {
+        if (summaryBar) {
+            summaryBar.innerHTML = `<span><b>0</b> turnos encontrados en el rango</span><span>Total: <b>$0.00</b> · <b>Bs. 0,00</b></span>`;
+        }
         container.innerHTML = `
             <div style="text-align:center; padding:30px; color:var(--text-muted);">
-                <p style="font-weight:700; font-size:14px; color:var(--text-main);">No hay turnos registrados aún en la base de datos.</p>
+                <p style="font-weight:700; font-size:14px; color:var(--text-main);">No hay turnos registrados con los filtros seleccionados.</p>
             </div>`;
-        openModal('shiftHistoryModal');
         return;
     }
 
     let rowsHtml = '';
-    shifts.forEach((s) => {
+    filtered.forEach((s) => {
         const isClosed = (s.estado === 'cerrada');
         const count = Array.isArray(s.ventasIds) ? s.ventasIds.length : 0;
-        const totalUSD = (typeof s.totalVentasUSD === 'number') ? s.totalVentasUSD : (s.totalesPorMetodo ? Object.values(s.totalesPorMetodo).reduce((a, b) => a + (parseFloat(b.totalUSD || b) || 0), 0) : 0);
-        const totalBs = (typeof s.totalVentasBs === 'number') ? s.totalVentasBs : (totalUSD * 917.78);
+        const totalUSD = (typeof s.totalVentasUSD === 'number')
+            ? s.totalVentasUSD
+            : (s.totalesPorMetodo ? Object.values(s.totalesPorMetodo).reduce((a, b) => a + (parseFloat(b.totalUSD || b) || 0), 0) : 0);
+        const shiftRate = parseFloat(s.tasaBCV) || defaultBcv;
+        const totalBs = (typeof s.totalVentasBs === 'number') ? s.totalVentasBs : (totalUSD * shiftRate);
         const fecha = s.fechaCierre ? formatDateTimeSafe(s.fechaCierre) : formatDateTimeSafe(s.fechaApertura);
+        const cajero = _escHtml(s.usuario || 'MASTER');
+        const safeId = _escHtml(s.id);
+
+        sumOps += count;
+        sumUSD += totalUSD;
+        sumBs += totalBs;
 
         rowsHtml += `
             <tr style="border-bottom:1px solid var(--border-color);">
                 <td style="padding:10px 12px; font-weight:800; color:var(--text-main);">
-                    <span class="code-badge" style="font-weight:800; font-size:11px;">${s.id}</span>
+                    <span class="code-badge" style="font-weight:800; font-size:11px;">${safeId}</span>
                 </td>
-                <td style="padding:10px 12px; font-size:12px; color:var(--text-muted);">${fecha}</td>
-                <td style="padding:10px 12px; font-size:12px; font-weight:700;">${s.usuario || 'MASTER'}</td>
+                <td style="padding:10px 12px; font-size:12px; color:var(--text-muted);">${_escHtml(fecha)}</td>
+                <td style="padding:10px 12px; font-size:12px; font-weight:700;">${cajero}</td>
                 <td style="padding:10px 12px; text-align:center; font-size:12px;">${count} ventas</td>
                 <td style="padding:10px 12px; text-align:right; font-weight:800; color:#0f172a; font-size:13px;">$${totalUSD.toFixed(2)}</td>
                 <td style="padding:10px 12px; text-align:right; font-weight:700; color:#475569; font-size:12px;">Bs. ${totalBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
@@ -6771,11 +7196,11 @@ function openShiftHistoryModal() {
                 </td>
                 <td style="padding:10px 12px; text-align:right;">
                     <div style="display:flex; justify-content:flex-end; gap:6px;">
-                        <button type="button" class="header-action-btn btn-secondary-action" style="padding:4px 8px; font-size:11px; background:#eff6ff; color:#1d4ed8; border-color:#bfdbfe;" onclick="printShiftClosingPDF('${s.id}')" title="Imprimir o guardar en PDF">
+                        <button type="button" class="header-action-btn btn-secondary-action" style="padding:4px 8px; font-size:11px; background:#eff6ff; color:#1d4ed8; border-color:#bfdbfe;" onclick="printShiftClosingPDF('${safeId}')" title="Imprimir o guardar en PDF">
                             <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 6 2 18 2 18 9"></polyline><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path><rect x="6" y="14" width="12" height="8"></rect></svg>
                             PDF
                         </button>
-                        <button type="button" class="header-action-btn btn-secondary-action" style="padding:4px 8px; font-size:11px; background:#ecfdf5; color:#047857; border-color:#a7f3d0;" onclick="downloadShiftClosingExcel('${s.id}')" title="Descargar en Excel">
+                        <button type="button" class="header-action-btn btn-secondary-action" style="padding:4px 8px; font-size:11px; background:#ecfdf5; color:#047857; border-color:#a7f3d0;" onclick="downloadShiftClosingExcel('${safeId}')" title="Descargar en Excel">
                             <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>
                             Excel
                         </button>
@@ -6784,6 +7209,13 @@ function openShiftHistoryModal() {
             </tr>
         `;
     });
+
+    if (summaryBar) {
+        summaryBar.innerHTML = `
+            <span><b>${filtered.length}</b> ${filtered.length === 1 ? 'turno' : 'turnos'} · <b>${sumOps}</b> operaciones</span>
+            <span>Acumulado: <b>$${sumUSD.toFixed(2)} USD</b> · <b>Bs. ${sumBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</b></span>
+        `;
+    }
 
     container.innerHTML = `
         <table class="data-table" style="width:100%;">
@@ -6804,8 +7236,19 @@ function openShiftHistoryModal() {
             </tbody>
         </table>
     `;
+}
 
+function openShiftHistoryModal() {
+    renderShiftHistoryTable();
     openModal('shiftHistoryModal');
+    if (typeof NovaSupabase !== 'undefined' && typeof NovaSupabase.syncNow === 'function') {
+        Promise.resolve(NovaSupabase.syncNow()).then(() => {
+            const modal = document.getElementById('shiftHistoryModal');
+            if (modal && modal.classList.contains('active')) {
+                renderShiftHistoryTable();
+            }
+        }).catch(() => {});
+    }
 }
 
 // ==============================================================================
@@ -7669,7 +8112,14 @@ function viewPurchaseDetails(purchaseId) {
     if (nameEl) nameEl.innerText = p.proveedorNombre || 'Proveedor Distribuidor';
 
     const extraEl = document.getElementById('purDetailSupplierExtra');
-    if (extraEl) extraEl.innerHTML = '';
+    if (extraEl) {
+        const suppliers = (typeof NovaDB !== 'undefined' && NovaDB.getSuppliers) ? NovaDB.getSuppliers() : [];
+        const sup = suppliers.find(s => s && (s.id === p.proveedorId || (s.razonSocial && s.razonSocial === p.proveedorNombre)));
+        const parts = [];
+        if (sup && sup.rif) parts.push(`RIF: ${_escHtml(sup.rif)}`);
+        if (sup && sup.telefono) parts.push(`Tel: ${_escHtml(sup.telefono)}`);
+        extraEl.innerHTML = parts.join(' · ');
+    }
 
     // Populate items table
     const tbody = document.getElementById('purDetailTableBody');
@@ -8101,18 +8551,56 @@ function confirmDeleteCustomer(customerId) {
     }
 }
 
+function formatPhoneWithHyphen(inputEl, evt) {
+    if (!inputEl) return;
+    const digits = String(inputEl.value || '').replace(/\D/g, '').slice(0, 11);
+    const isDeleting = evt && evt.inputType && evt.inputType.startsWith('delete');
+    if (digits.length > 4) {
+        inputEl.value = digits.slice(0, 4) + '-' + digits.slice(4);
+    } else if (digits.length === 4 && !isDeleting) {
+        inputEl.value = digits + '-';
+    } else {
+        inputEl.value = digits;
+    }
+}
+
 function openAddCustomerModal() {
+    const nom = document.getElementById('custNombre');
+    const rt = document.getElementById('custRifType');
+    const rif = document.getElementById('custRif');
+    const tel = document.getElementById('custTelefono');
+    const dir = document.getElementById('custDireccion');
+    if (nom) nom.value = '';
+    if (rt) rt.value = 'V-';
+    if (rif) rif.value = '';
+    if (tel) tel.value = '';
+    if (dir) dir.value = '';
     openModal('addCustomerModal');
+    if (nom) setTimeout(() => nom.focus(), 80);
 }
 
 function submitNewCustomer() {
     const nombre = document.getElementById('custNombre').value.trim();
-    const rif = document.getElementById('custRif').value.trim();
+    const rifTypeEl = document.getElementById('custRifType');
+    const rifPrefix = rifTypeEl ? rifTypeEl.value : 'V-';
+    const rifRaw = document.getElementById('custRif').value.trim().replace(/^[VJEG]-?/i, '').replace(/[^0-9]/g, '');
+    const rif = rifRaw ? (rifPrefix + rifRaw).toUpperCase() : '';
     const telefono = document.getElementById('custTelefono').value.trim();
     const direccion = document.getElementById('custDireccion') ? document.getElementById('custDireccion').value.trim() : '';
 
-    if (!nombre || !rif) {
-        showNovaAlert({ title: "Datos Requeridos", message: "El nombre y el RIF/Cédula son obligatorios.", type: "warning" });
+    if (!nombre || !rifRaw || rifRaw.length < 5) {
+        showNovaAlert({ title: "Datos Requeridos", message: "El nombre y un número de Cédula/RIF válido (mínimo 5 dígitos) son obligatorios.", type: "warning" });
+        return;
+    }
+
+    const normNewRif = rif.replace(/[^A-Z0-9]/g, '');
+    const existingCust = NovaDB.getCustomers().find(c => c && c.rif && c.rif.toUpperCase().replace(/[^A-Z0-9]/g, '') === normNewRif);
+    if (existingCust) {
+        showNovaAlert({
+            title: "Cliente Ya Registrado",
+            message: `El RIF/Cédula <b>${_escHtml(rif)}</b> ya pertenece a <b>${_escHtml(existingCust.nombre)}</b>.`,
+            type: "warning"
+        });
         return;
     }
 
@@ -8122,6 +8610,7 @@ function submitNewCustomer() {
 
     // Limpiar campos
     document.getElementById('custNombre').value = '';
+    if (rifTypeEl) rifTypeEl.value = 'V-';
     document.getElementById('custRif').value = '';
     document.getElementById('custTelefono').value = '';
     if (document.getElementById('custDireccion')) document.getElementById('custDireccion').value = '';
@@ -8158,13 +8647,14 @@ function filterQuickCustomerSearch(query) {
 
     const customers = NovaDB.getCustomers();
     const q = (query || '').toLowerCase().trim();
+    const normQ = _normPhoneOrRifQuery(query);
 
     const filtered = customers.filter(c => {
         if (!q) return true;
         const nombre = (c.nombre || '').toLowerCase();
-        const rif = (c.rif || '').toLowerCase();
-        const tel = (c.telefono || '').toLowerCase();
-        return nombre.includes(q) || rif.includes(q) || tel.includes(q);
+        const rif = _normPhoneOrRifQuery(c.rif || '');
+        const tel = _normPhoneOrRifQuery(c.telefono || '');
+        return nombre.includes(q) || rif.includes(normQ) || tel.includes(normQ);
     });
 
     if (filtered.length === 0) {
@@ -8532,11 +9022,6 @@ function launchMarketingWhatsApp() {
     window.open(url, '_blank');
 }
 
-function sendMarketingWhatsApp(tipo) {
-    loadMarketingTemplate(tipo);
-    launchMarketingWhatsApp();
-}
-
 // ==============================================================================
 // 8. MÓDULO: CONFIGURACIÓN Y RESPALDOS
 // ==============================================================================
@@ -8551,8 +9036,13 @@ function renderSettingsView() {
 }
 
 function saveCompanySettings() {
-    const tasaBCV = parseFloat(document.getElementById('cfgTasaBCV').value) || 897.54;
-    const tasaInterna = parseFloat(document.getElementById('cfgTasaInterna').value) || 1050;
+    const current = NovaDB.getSettings();
+    const tasaBCV = parseFloat(document.getElementById('cfgTasaBCV').value);
+    const tasaInterna = parseFloat(document.getElementById('cfgTasaInterna').value);
+    if (isNaN(tasaBCV) || tasaBCV <= 0 || isNaN(tasaInterna) || tasaInterna <= 0) {
+        showNovaAlert({ title: "Tasas Inválidas", message: "La tasa BCV y la tasa interna deben ser números mayores a 0.", type: "warning" });
+        return;
+    }
     const nombre = document.getElementById('cfgNombreEmpresa').value.trim();
     const rif = document.getElementById('cfgRifEmpresa').value.trim();
     const telefono = document.getElementById('cfgTelefonoEmpresa').value.trim();
@@ -8561,16 +9051,19 @@ function saveCompanySettings() {
     NovaDB.updateSettings({
         tasaBCV,
         tasaInterna,
-        empresa: { nombre, rif, telefono, direccion }
+        empresa: Object.assign({}, current.empresa || {}, { nombre, rif, telefono, direccion })
     });
 
     updateBCVDisplay();
     try {
         if (typeof BroadcastChannel !== 'undefined') {
             const bc = new BroadcastChannel('nova_pos_channel');
-            bc.postMessage({ type: 'BCV_RATE_UPDATED', rate: tasaBCV });
+            bc.postMessage({ type: 'BCV_RATE_UPDATED', rate: tasaBCV, internalRate: tasaInterna });
+            bc.close();
         }
-    } catch (e) { }
+    } catch (e) {
+        console.warn('[saveCompanySettings] BroadcastChannel:', e);
+    }
     showNovaAlert({ title: "Configuración Guardada", message: "Los parámetros del sistema y la tasa oficial han sido actualizados en la red.", type: "success" });
 }
 

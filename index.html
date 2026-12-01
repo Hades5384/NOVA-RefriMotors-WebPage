@@ -18,9 +18,7 @@
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 </head>
 
-<body>
-
-    <body class="erp-locked">
+<body class="erp-locked">
         <!-- ==========================================================
          PANTALLA DE ACCESO OBLIGATORIO Y BLOQUEO DE TERMINAL (LOGIN GATE)
          ========================================================== -->
@@ -589,8 +587,8 @@
                                             <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
                                         </svg>
                                         <input type="text" id="posSearchInput" class="pos-search-input"
-                                            placeholder="Buscar por código, nombre o modelo... [Tecla F2]"
-                                            oninput="filterPOS()">
+                                            placeholder="Buscar por código, nombre, modelo o escanear código... [Tecla F2]"
+                                            oninput="filterPOS()" onkeydown="handlePOSSearchKeydown(event)">
                                     </div>
                                 </div>
 
@@ -803,10 +801,10 @@
                                     </select>
                                 </div>
                                 <div class="table-toolbar-right" id="invMasterToolbarActions">
-                                    <button class="header-action-btn btn-secondary-action" id="btnOpenStockInModal"
-                                        onclick="openStockInModal()"
+                                    <button class="header-action-btn btn-secondary-action" id="btnOpenStockAdjustModal"
+                                        onclick="openStockAdjustModal('in')"
                                         style="display:inline-flex; align-items:center; gap:6px;"
-                                        title="Cargar existencias de repuestos al almacén">
+                                        title="Cargar, restar, fijar stock (incluyendo 0) o reportar merma / dañado">
                                         <svg viewBox="0 0 24 24" width="15" height="15" fill="none"
                                             stroke="currentColor" stroke-width="2">
                                             <path
@@ -815,19 +813,7 @@
                                             <polyline points="12 12 12 17"></polyline>
                                             <line x1="9.5" y1="14.5" x2="14.5" y2="14.5"></line>
                                         </svg>
-                                        Cargar Existencias
-                                    </button>
-                                    <button class="header-action-btn" id="btnOpenStockOutModal"
-                                        onclick="openStockOutModal()"
-                                        style="display:inline-flex; align-items:center; gap:6px; background:#fef2f2; color:#b91c1c; border:1px solid #fecaca;"
-                                        title="Registrar producto dañado, merma, fuga o baja de inventario">
-                                        <svg viewBox="0 0 24 24" width="15" height="15" fill="none"
-                                            stroke="currentColor" stroke-width="2">
-                                            <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
-                                            <line x1="12" y1="9" x2="12" y2="13"></line>
-                                            <line x1="12" y1="17" x2="12.01" y2="17"></line>
-                                        </svg>
-                                        Reportar Merma / Dañado
+                                        Ajuste de Existencias
                                     </button>
                                     <button class="header-action-btn btn-secondary-action" id="btnOpenBulkCategoryModal"
                                         onclick="openBulkCategoryModal()"
@@ -864,7 +850,6 @@
                                             <th>P. Divisas ($)</th>
                                             <th style="text-align:center;">Existencias</th>
                                             <th>Estado</th>
-                                            <th style="text-align:right;">Acciones</th>
                                         </tr>
                                     </thead>
                                     <tbody id="inventoryTableBody">
@@ -2025,54 +2010,6 @@
         </div>
 
         <!-- ==========================================================
-         MODAL 4: REGISTRAR GASTO / EGRESO
-         ========================================================== -->
-        <div class="erp-modal-overlay" id="addExpenseModal">
-            <div class="erp-modal-card" style="max-width: 620px; width: 95%;">
-                <div class="erp-modal-header">
-                    <span class="erp-modal-title">Registrar Gasto de Caja</span>
-                    <button class="erp-modal-close" onclick="closeModal('addExpenseModal')">✕</button>
-                </div>
-                <div class="erp-modal-body">
-                    <div class="form-group">
-                        <label>Concepto del Gasto:</label>
-                        <input type="text" id="expConcepto" class="form-input"
-                            placeholder="Ej: Flete de encomienda / Compra de bolsas">
-                    </div>
-                    <div class="form-row-2">
-                        <div class="form-group">
-                            <label>Categoría:</label>
-                            <select id="expCategoria" class="form-select">
-                                <option value="Operativo">Operativo / Caja Chica</option>
-                                <option value="Fletes">Fletes y Logística</option>
-                                <option value="Suministros">Suministros y Empaque</option>
-                                <option value="Alquiler / Servicios">Servicios / Alquiler</option>
-                            </select>
-                        </div>
-                        <div class="form-group">
-                            <label>Monto en USD ($):</label>
-                            <input type="number" step="0.01" id="expMonto" class="form-input" placeholder="0.00">
-                        </div>
-                    </div>
-                    <div class="form-group">
-                        <label>Forma de Salida de Dinero:</label>
-                        <select id="expMetodo" class="form-select">
-                            <option value="Efectivo USD">Efectivo USD (Gaveta)</option>
-                            <option value="Efectivo Bs">Efectivo Bolívares</option>
-                            <option value="Pago Móvil">Pago Móvil</option>
-                        </select>
-                    </div>
-                </div>
-                <div class="erp-modal-footer">
-                    <button class="header-action-btn btn-secondary-action"
-                        onclick="closeModal('addExpenseModal')">Cancelar</button>
-                    <button class="header-action-btn btn-primary-action" onclick="submitNewExpense()">Guardar
-                        Gasto</button>
-                </div>
-            </div>
-        </div>
-
-        <!-- ==========================================================
          MODAL 5: ARQUEO Y CIERRE DE CAJA (CORTE Z)
          ========================================================== -->
         <div class="erp-modal-overlay" id="reconciliationModal">
@@ -2323,8 +2260,21 @@
                     <button class="erp-modal-close" onclick="closeModal('shiftHistoryModal')">✕</button>
                 </div>
                 <div class="erp-modal-body" style="padding: 20px;">
+                    <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between; background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; padding:10px 12px; margin-bottom:12px;">
+                        <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+                            <input type="text" id="shiftHistSearch" class="form-input" placeholder="Buscar turno o cajero..." oninput="renderShiftHistoryTable()" style="width:185px; font-size:12px; padding:5px 9px; height:auto;">
+                            <input type="date" id="shiftHistFrom" class="form-input" onchange="renderShiftHistoryTable()" title="Desde fecha" style="width:132px; font-size:12px; padding:5px 8px; height:auto;">
+                            <input type="date" id="shiftHistTo" class="form-input" onchange="renderShiftHistoryTable()" title="Hasta fecha" style="width:132px; font-size:12px; padding:5px 8px; height:auto;">
+                        </div>
+                        <div style="display:flex; gap:5px; flex-wrap:wrap;">
+                            <button type="button" class="stock-reason-chip" onclick="setShiftHistoryRange('month')">Este Mes</button>
+                            <button type="button" class="stock-reason-chip" onclick="setShiftHistoryRange('90d')">Últimos 90 días</button>
+                            <button type="button" class="stock-reason-chip" onclick="setShiftHistoryRange('all')">Todo el Historial</button>
+                        </div>
+                    </div>
+                    <div id="shiftHistorySummaryBar" style="display:flex; flex-wrap:wrap; gap:12px; justify-content:space-between; align-items:center; background:#eff6ff; border:1px solid #bfdbfe; border-radius:8px; padding:8px 14px; margin-bottom:12px; font-size:12px; color:#1e3a8a;"></div>
                     <div class="table-responsive" id="shiftHistoryTableContainer"
-                        style="max-height: 440px; overflow-y: auto;">
+                        style="max-height: 400px; overflow-y: auto;">
                         <!-- Tabla de turnos históricos -->
                     </div>
                 </div>
@@ -2662,6 +2612,8 @@
                                 Distribuidor:</span>
                             <div id="purDetailSupplierName"
                                 style="font-size:16px; font-weight:800; color:#0f172a; margin-top:4px;">-</div>
+                            <div id="purDetailSupplierExtra"
+                                style="font-size:11.5px; color:#64748b; margin-top:3px;"></div>
                         </div>
                         <div
                             style="border-left: 1px solid #e2e8f0; padding-left: 14px; display:flex; flex-direction:column; justify-content:center; gap:6px;">
@@ -2792,11 +2744,17 @@
                     <div class="form-row-2">
                         <div class="form-group">
                             <label>RIF / Cédula:</label>
-                            <input type="text" id="custRif" class="form-input" placeholder="V-12345678 / J-123456789">
+                            <div style="display:flex; gap:6px; align-items:stretch;">
+                                <select id="custRifType" class="form-input" style="width:68px; flex:0 0 68px; font-weight:700; text-align:center; padding:8px 4px;">
+                                    <option value="V-">V</option>
+                                    <option value="J-">J</option>
+                                </select>
+                                <input type="text" id="custRif" class="form-input" style="flex:1;" placeholder="11235434" inputmode="numeric" oninput="this.value = this.value.replace(/[^0-9]/g, '')">
+                            </div>
                         </div>
                         <div class="form-group">
                             <label>Teléfono WhatsApp:</label>
-                            <input type="text" id="custTelefono" class="form-input" placeholder="0414-1234567">
+                            <input type="text" id="custTelefono" class="form-input" placeholder="0414-1234567" maxlength="12" inputmode="tel" oninput="formatPhoneWithHyphen(this, event)">
                         </div>
                     </div>
                     <div class="form-group">
@@ -3010,16 +2968,33 @@
                             </svg>
                         </div>
                         <div>
-                            <span id="loadStockModalTitle" class="erp-modal-title" style="display:block; font-size:16px; font-weight:800;">Cargar
-                                Existencias al Inventario</span>
-                            <span id="loadStockModalSubtitle" style="font-size:12px; color:var(--text-muted);">Añade unidades a los repuestos del
-                                catálogo con justificativo y responsable</span>
+                            <span id="loadStockModalTitle" class="erp-modal-title" style="display:block; font-size:16px; font-weight:800;">Ajuste de Existencias</span>
+                            <span id="loadStockModalSubtitle" style="font-size:12px; color:var(--text-muted);">Carga, descuenta o fija existencias del inventario con justificativo y responsable</span>
                         </div>
                     </div>
                     <button class="erp-modal-close" onclick="closeModal('loadStockModal')">✕</button>
                 </div>
 
                 <div class="erp-modal-body" style="padding: 20px;">
+                    <!-- Tipo de Operación -->
+                    <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; background:#f1f5f9; border:1px solid #cbd5e1; border-radius:8px; padding:8px 12px; margin-bottom:14px;">
+                        <span style="font-size:12px; font-weight:800; color:#334155;">Tipo de Ajuste:</span>
+                        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                            <button type="button" id="stockModeBtnIn" class="stock-reason-chip" onclick="setStockBatchMode('in')" style="font-weight:800; display:inline-flex; align-items:center; gap:5px;">
+                                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+                                Sumar (+)
+                            </button>
+                            <button type="button" id="stockModeBtnOut" class="stock-reason-chip" onclick="setStockBatchMode('out')" style="font-weight:800; display:inline-flex; align-items:center; gap:5px;">
+                                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+                                Restar / Merma (-)
+                            </button>
+                            <button type="button" id="stockModeBtnSet" class="stock-reason-chip" onclick="setStockBatchMode('set')" style="font-weight:800; display:inline-flex; align-items:center; gap:5px;">
+                                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="9"></circle><circle cx="12" cy="12" r="3"></circle></svg>
+                                Fijar Stock Exacto (=)
+                            </button>
+                        </div>
+                    </div>
+
                     <!-- Justificación y Responsable -->
                     <div style="display:grid; grid-template-columns: 2fr 1fr; gap:14px; margin-bottom: 14px;">
                         <div class="form-group" style="margin-bottom:0;">
@@ -3027,12 +3002,38 @@
                                 style="font-weight:700; font-size:12px; display:block; margin-bottom:4px;">Descripción /
                                 Justificativo de la Acción: <span style="color:var(--danger)">*</span></label>
                             <input type="text" id="stockInReason" class="form-input"
-                                placeholder="Ej: Conteo físico, reingreso de mercancía, garantía...">
+                                placeholder="Ej: Conteo físico, reingreso, ajuste a 0, producto dañado...">
                             <div id="stockInReasonChips" style="display:flex; gap:6px; margin-top:6px; flex-wrap:wrap;">
-                                <button type="button" class="stock-reason-chip"
-                                    onclick="setStockInReasonPreset('Ajuste Conteo Físico')">📋 Conteo Físico</button>
-                                <button type="button" class="stock-reason-chip"
-                                    onclick="setStockInReasonPreset('Reingreso / Devolución')">🔄 Reingreso</button>
+                                <button type="button" class="stock-reason-chip" style="display:inline-flex; align-items:center; gap:5px;"
+                                    onclick="setStockInReasonPreset('Ajuste Conteo Físico')">
+                                    <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"></path><rect x="9" y="3" width="6" height="4" rx="1"></rect></svg>
+                                    Conteo Físico
+                                </button>
+                                <button type="button" class="stock-reason-chip" style="display:inline-flex; align-items:center; gap:5px;"
+                                    onclick="setStockInReasonPreset('Reingreso / Devolución')">
+                                    <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg>
+                                    Reingreso
+                                </button>
+                                <button type="button" class="stock-reason-chip" style="display:inline-flex; align-items:center; gap:5px;"
+                                    onclick="setStockInReasonPreset('Producto vino dañado de proveedor')">
+                                    <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path></svg>
+                                    Vino Dañado
+                                </button>
+                                <button type="button" class="stock-reason-chip" style="display:inline-flex; align-items:center; gap:5px;"
+                                    onclick="setStockInReasonPreset('Dañado en almacén / manipulación')">
+                                    <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>
+                                    Dañado en Almacén
+                                </button>
+                                <button type="button" class="stock-reason-chip" style="display:inline-flex; align-items:center; gap:5px;"
+                                    onclick="setStockInReasonPreset('Fuga de gas / Merma')">
+                                    <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><path d="M9.59 4.59A2 2 0 1 1 11 8H2m10.59 11.41A2 2 0 1 0 14 16H2m15.73-8.27A2.5 2.5 0 1 1 19.5 12H2"></path></svg>
+                                    Fuga / Merma
+                                </button>
+                                <button type="button" class="stock-reason-chip" style="display:inline-flex; align-items:center; gap:5px;"
+                                    onclick="setStockInReasonPreset('Autoconsumo en taller')">
+                                    <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"></path></svg>
+                                    Autoconsumo
+                                </button>
                             </div>
                         </div>
                         <div class="form-group" style="margin-bottom:0;">
@@ -3067,7 +3068,7 @@
                             </div>
                             <div style="width: 100px;">
                                 <input type="number" id="stockInQuantity" class="form-input" placeholder="Cantidad"
-                                    min="1" step="1" value="1"
+                                    min="0" step="1" value="1"
                                     onkeydown="if(event.key==='Enter') addSelectedProductToStockInList()"
                                     style="font-size:14px; font-weight:800; text-align:center;">
                             </div>
@@ -3242,13 +3243,16 @@
             <div class="erp-modal-card" style="max-width: 780px; width: 95%;">
                 <div class="erp-modal-header">
                     <span class="erp-modal-title">Agregar Nuevo Repuesto al Catálogo</span>
-                    <button class="erp-modal-close" onclick="closeModal('addNewProductModal')">✕</button>
+                    <button class="erp-modal-close" onclick="closeAddNewProductModal()">✕</button>
                 </div>
                 <div class="erp-modal-body" style="padding: 22px;">
                     <div class="form-row-3" style="margin-bottom: 14px;">
                         <div class="form-group">
-                            <label>Código / SKU:</label>
-                            <input type="text" id="newProdId" class="form-input" placeholder="Ej: MOT045">
+                            <label>Código / SKU (Solo MAYÚSCULAS):</label>
+                            <input type="text" id="newProdId" class="form-input" placeholder="Ej: MOT045 o VFV-001"
+                                maxlength="7" autocomplete="off"
+                                style="text-transform:uppercase; font-weight:800;"
+                                oninput="this.value = this.value.toUpperCase().replace(/[^A-Z0-9-]/g, '');">
                         </div>
                         <div class="form-group">
                             <label>Categoría:</label>
@@ -3359,7 +3363,7 @@
                 </div>
                 <div class="erp-modal-footer">
                     <button class="header-action-btn btn-secondary-action"
-                        onclick="closeModal('addNewProductModal')">Cancelar</button>
+                        onclick="closeAddNewProductModal()">Cancelar</button>
                     <button class="header-action-btn btn-primary-action" onclick="submitNewProduct()">Guardar en
                         Inventario</button>
                 </div>
@@ -3387,12 +3391,14 @@
 
                     <!-- Ficha del Repuesto -->
                     <div
-                        style="display:flex; align-items:center; justify-content:space-between; background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; padding:10px 14px; margin-bottom:16px;">
+                        style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; padding:10px 14px; margin-bottom:16px;">
                         <div style="display:flex; align-items:center; gap:8px;">
                             <span style="font-size:11px; font-weight:800; color:#64748b; text-transform:uppercase;">SKU
                                 / Código:</span>
                             <span class="code-badge" id="editProdCodeBadge"
                                 style="font-size:12px; font-weight:800;">PROD-000</span>
+                            <span id="editProdStockBadge"
+                                style="font-size:11.5px; font-weight:800; padding:2px 8px; border-radius:6px; background:#e2e8f0; color:#334155;">Stock: 0 und.</span>
                         </div>
                         <div style="display:flex; align-items:center; gap:6px;">
                             <span style="font-size:11px; font-weight:700; color:#475569;">Categoría:</span>
@@ -3581,6 +3587,20 @@
                         </div>
                     </div>
 
+                    <!-- INHABILITAR CÓDIGO (DEJAR VACÍO PARA USO FUTURO) -->
+                    <div id="editProdDisabledBox" style="background:#fff7ed; border:1px solid #fed7aa; border-radius:8px; padding:11px 14px; margin-top:12px;">
+                        <label style="display:flex; align-items:center; justify-content:space-between; cursor:pointer; margin:0;">
+                            <span style="display:flex; align-items:center; gap:8px; font-weight:800; font-size:12.5px; color:#9a3412;">
+                                <input type="checkbox" id="editProdDisabled" onchange="toggleEditProdDisabledState(true)" style="width:16px; height:16px; accent-color:#c2410c;">
+                                Inhabilitar Código (Dejar vacío para uso futuro)
+                            </span>
+                            <span id="editProdDisabledBadge" style="font-size:10.5px; font-weight:700; color:#64748b; background:#e2e8f0; padding:2px 8px; border-radius:10px;">Activo</span>
+                        </label>
+                        <p id="editProdDisabledNotice" style="display:none; font-size:11.5px; color:#9a3412; margin:8px 0 0 0; line-height:1.4;">
+                            Al guardar, este código quedará <b>totalmente vacío</b> (nombre, descripción, costo, stock y oferta en cero) y <b>no aparecerá en el Punto de Venta</b>. Podrás reutilizarlo en el futuro desde Inventario.
+                        </p>
+                    </div>
+
                     <!-- Persona Responsable de la Modificación / Auditoría -->
                     <div class="form-group" style="margin-top: 14px; margin-bottom: 4px;">
                         <label style="font-weight: 700; color: #1e293b; display: flex; align-items: center; justify-content: space-between;">
@@ -3593,18 +3613,29 @@
                         <span style="font-size:11px; color:#64748b; display:block; margin-top:3px;">Identifica quién autorizó la modificación de costos, utilidades o precios para la bitácora inmutable.</span>
                     </div>
                 </div>
-                <div class="erp-modal-footer">
-                    <button type="button" class="header-action-btn btn-secondary-action"
-                        onclick="closeModal('editProductModal')">Cancelar</button>
-                    <button type="button" class="header-action-btn btn-primary-action" onclick="saveEditedProduct()">
-                        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor"
-                            stroke-width="2">
-                            <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path>
-                            <polyline points="17 21 17 13 7 13 7 21"></polyline>
-                            <polyline points="7 3 7 8 15 8"></polyline>
+                <div class="erp-modal-footer" style="display:flex; justify-content:space-between; align-items:center; gap:10px;">
+                    <button type="button" class="header-action-btn" onclick="deleteEditedProductFromModal()"
+                        style="background:#fef2f2; color:#b91c1c; border:1px solid #fecaca; display:inline-flex; align-items:center; gap:6px;"
+                        title="Eliminar permanentemente este producto del catálogo">
+                        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <polyline points="3 6 5 6 21 6"></polyline>
+                            <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
                         </svg>
-                        Guardar Cambios
+                        Eliminar Producto
                     </button>
+                    <div style="display:flex; gap:8px; align-items:center;">
+                        <button type="button" class="header-action-btn btn-secondary-action"
+                            onclick="closeModal('editProductModal')">Cancelar</button>
+                        <button type="button" class="header-action-btn btn-primary-action" onclick="saveEditedProduct()">
+                            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor"
+                                stroke-width="2">
+                                <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path>
+                                <polyline points="17 21 17 13 7 13 7 21"></polyline>
+                                <polyline points="7 3 7 8 15 8"></polyline>
+                            </svg>
+                            Guardar Cambios
+                        </button>
+                    </div>
                 </div>
             </div>
         </div>

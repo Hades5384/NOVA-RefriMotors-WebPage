@@ -176,3 +176,16 @@ CREATE POLICY "Permitir todo en proveedores" ON proveedores FOR ALL USING (true)
 CREATE POLICY "Permitir todo en compras" ON compras FOR ALL USING (true) WITH CHECK (true);
 CREATE POLICY "Permitir todo en movimientos_stock" ON movimientos_stock FOR ALL USING (true) WITH CHECK (true);
 CREATE POLICY "Permitir todo en configuracion" ON configuracion FOR ALL USING (true) WITH CHECK (true);
+
+-- Habilitar publicación Realtime para cambios de base de datos en vivo entre PCs
+DO $$
+DECLARE tbl TEXT;
+BEGIN
+    FOREACH tbl IN ARRAY ARRAY['productos','clientes','pedidos_mostrador','ventas','turnos_caja','egresos','proveedores','compras','movimientos_stock','configuracion']
+    LOOP
+        BEGIN
+            EXECUTE format('ALTER PUBLICATION supabase_realtime ADD TABLE %I', tbl);
+        EXCEPTION WHEN duplicate_object THEN NULL;
+        END;
+    END LOOP;
+END $$;
