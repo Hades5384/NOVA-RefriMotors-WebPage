@@ -151,8 +151,10 @@ CREATE TABLE IF NOT EXISTS configuracion (
 );
 
 -- ==============================================================================
--- HABILITAR POLÍTICAS DE ACCESO PÚBLICO / ANON PARA LAS TABLAS (REST API)
--- Permite que la clave anónima/publishable del navegador pueda leer y escribir.
+-- HABILITAR POLÍTICAS RLS ESTRICTAS POR ROL (Supabase Auth + app_metadata)
+-- - anon (Web Pública): solo lectura de productos activos y configuracion; CRM clientes
+-- - authenticated (app_metadata.role = 'seller'): lectura catálogo/tasas + clientes + pedidos_mostrador
+-- - authenticated (app_metadata.role = 'admin'): control total sobre las 10 tablas
 -- ==============================================================================
 ALTER TABLE productos ENABLE ROW LEVEL SECURITY;
 ALTER TABLE clientes ENABLE ROW LEVEL SECURITY;
@@ -165,17 +167,78 @@ ALTER TABLE compras ENABLE ROW LEVEL SECURITY;
 ALTER TABLE movimientos_stock ENABLE ROW LEVEL SECURITY;
 ALTER TABLE configuracion ENABLE ROW LEVEL SECURITY;
 
--- Crear políticas universales de lectura y escritura para el frontend SPA
-CREATE POLICY "Permitir todo en productos" ON productos FOR ALL USING (true) WITH CHECK (true);
-CREATE POLICY "Permitir todo en clientes" ON clientes FOR ALL USING (true) WITH CHECK (true);
-CREATE POLICY "Permitir todo en pedidos_mostrador" ON pedidos_mostrador FOR ALL USING (true) WITH CHECK (true);
-CREATE POLICY "Permitir todo en ventas" ON ventas FOR ALL USING (true) WITH CHECK (true);
-CREATE POLICY "Permitir todo en turnos_caja" ON turnos_caja FOR ALL USING (true) WITH CHECK (true);
-CREATE POLICY "Permitir todo en egresos" ON egresos FOR ALL USING (true) WITH CHECK (true);
-CREATE POLICY "Permitir todo en proveedores" ON proveedores FOR ALL USING (true) WITH CHECK (true);
-CREATE POLICY "Permitir todo en compras" ON compras FOR ALL USING (true) WITH CHECK (true);
-CREATE POLICY "Permitir todo en movimientos_stock" ON movimientos_stock FOR ALL USING (true) WITH CHECK (true);
-CREATE POLICY "Permitir todo en configuracion" ON configuracion FOR ALL USING (true) WITH CHECK (true);
+-- Función auxiliar SQL (SECURITY INVOKER) para leer el rol inmutable desde app_metadata del JWT
+CREATE OR REPLACE FUNCTION public.nova_jwt_role()
+RETURNS TEXT
+LANGUAGE sql
+STABLE
+AS $$
+    SELECT COALESCE(auth.jwt() -> 'app_metadata' ->> 'role', '');
+$$;
+
+-- 1. PRODUCTOS: público lee activos; seller lee todos; admin escribe
+CREATE POLICY "anon_select_productos_activos" ON productos
+    FOR SELECT TO anon USING (activo = true);
+CREATE POLICY "erp_select_productos" ON productos
+    FOR SELECT TO authenticated USING (public.nova_jwt_role() IN ('admin', 'seller'));
+CREATE POLICY "admin_all_productos" ON productos
+    FOR ALL TO authenticated
+    USING (public.nova_jwt_role() = 'admin')
+    WITH CHECK (public.nova_jwt_role() = 'admin');
+
+-- 2. CONFIGURACION: público y seller leen; admin escribe
+CREATE POLICY "anon_select_configuracion" ON configuracion
+    FOR SELECT TO anon USING (true);
+CREATE POLICY "erp_select_configuracion" ON configuracion
+    FOR SELECT TO authenticated USING (public.nova_jwt_role() IN ('admin', 'seller'));
+CREATE POLICY "admin_all_configuracion" ON configuracion
+    FOR ALL TO authenticated
+    USING (public.nova_jwt_role() = 'admin')
+    WITH CHECK (public.nova_jwt_role() = 'admin');
+
+-- 3. CLIENTES (CRM): público y seller leen/crean/actualizan; admin control total
+CREATE POLICY "anon_select_clientes" ON clientes
+    FOR SELECT TO anon USING (true);
+CREATE POLICY "anon_insert_clientes" ON clientes
+    FOR INSERT TO anon WITH CHECK (true);
+CREATE POLICY "anon_update_clientes" ON clientes
+    FOR UPDATE TO anon USING (true) WITH CHECK (true);
+CREATE POLICY "erp_select_clientes" ON clientes
+    FOR SELECT TO authenticated USING (public.nova_jwt_role() IN ('admin', 'seller'));
+CREATE POLICY "erp_insert_clientes" ON clientes
+    FOR INSERT TO authenticated WITH CHECK (public.nova_jwt_role() IN ('admin', 'seller'));
+CREATE POLICY "erp_update_clientes" ON clientes
+    FOR UPDATE TO authenticated
+    USING (public.nova_jwt_role() IN ('admin', 'seller'))
+    WITH CHECK (public.nova_jwt_role() IN ('admin', 'seller'));
+CREATE POLICY "admin_delete_clientes" ON clientes
+    FOR DELETE TO authenticated USING (public.nova_jwt_role() = 'admin');
+
+-- 4. PEDIDOS_MOSTRADOR: seller y admin leen/crean/actualizan; admin elimina
+CREATE POLICY "erp_select_pedidos" ON pedidos_mostrador
+    FOR SELECT TO authenticated USING (public.nova_jwt_role() IN ('admin', 'seller'));
+CREATE POLICY "erp_insert_pedidos" ON pedidos_mostrador
+    FOR INSERT TO authenticated WITH CHECK (public.nova_jwt_role() IN ('admin', 'seller'));
+CREATE POLICY "erp_update_pedidos" ON pedidos_mostrador
+    FOR UPDATE TO authenticated
+    USING (public.nova_jwt_role() IN ('admin', 'seller'))
+    WITH CHECK (public.nova_jwt_role() IN ('admin', 'seller'));
+CREATE POLICY "admin_delete_pedidos" ON pedidos_mostrador
+    FOR DELETE TO authenticated USING (public.nova_jwt_role() = 'admin');
+
+-- 5. TABLAS PRIVADAS DE ADMINISTRACIÓN / CAJA: exclusivamente admin (MASTER)
+CREATE POLICY "admin_all_ventas" ON ventas
+    FOR ALL TO authenticated USING (public.nova_jwt_role() = 'admin') WITH CHECK (public.nova_jwt_role() = 'admin');
+CREATE POLICY "admin_all_turnos_caja" ON turnos_caja
+    FOR ALL TO authenticated USING (public.nova_jwt_role() = 'admin') WITH CHECK (public.nova_jwt_role() = 'admin');
+CREATE POLICY "admin_all_egresos" ON egresos
+    FOR ALL TO authenticated USING (public.nova_jwt_role() = 'admin') WITH CHECK (public.nova_jwt_role() = 'admin');
+CREATE POLICY "admin_all_proveedores" ON proveedores
+    FOR ALL TO authenticated USING (public.nova_jwt_role() = 'admin') WITH CHECK (public.nova_jwt_role() = 'admin');
+CREATE POLICY "admin_all_compras" ON compras
+    FOR ALL TO authenticated USING (public.nova_jwt_role() = 'admin') WITH CHECK (public.nova_jwt_role() = 'admin');
+CREATE POLICY "admin_all_movimientos_stock" ON movimientos_stock
+    FOR ALL TO authenticated USING (public.nova_jwt_role() = 'admin') WITH CHECK (public.nova_jwt_role() = 'admin');
 
 -- Habilitar publicación Realtime para cambios de base de datos en vivo entre PCs
 DO $$

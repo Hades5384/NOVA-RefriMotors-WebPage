@@ -527,7 +527,7 @@ function renderDashboardView() {
                         <span class="dash-list-sub">Ej: ${_escHtml(firstLow.id)} · ${_escHtml(firstLow.name || 'Repuesto')} (${(typeof getEffectiveProductUtility === 'function' ? getEffectiveProductUtility(firstLow) : 0).toFixed(1)}%)</span>
                     </div>
                     <div class="dash-list-right" style="display:flex; align-items:center; gap:8px;">
-                        <button type="button" class="btn-secondary" style="padding:4px 9px; font-size:0.75rem;" onclick="navigateTo('inventory'); openEditProductModal('${_escHtml(firstLow.id)}')">Revisar</button>
+                        <button type="button" class="header-action-btn btn-secondary-action" style="padding:4px 10px; font-size:11.5px; height:auto;" onclick="navigateTo('inventory'); openEditProductModal('${_escHtml(firstLow.id)}')">Revisar</button>
                         <span class="dash-tag dash-tag-warn">Margen</span>
                     </div>
                 </div>
@@ -547,7 +547,7 @@ function renderDashboardView() {
                     </div>
                     <div class="dash-list-right" style="display:flex; align-items:center; gap:8px;">
                         <div class="dash-list-amount">${st} und.</div>
-                        <button type="button" class="btn-secondary" style="padding:4px 9px; font-size:0.75rem;" onclick="quickRestockProduct('${safeId}')">+ Reponer</button>
+                        <button type="button" class="header-action-btn btn-secondary-action" style="padding:4px 10px; font-size:11.5px; height:auto;" onclick="quickRestockProduct('${safeId}')">+ Reponer</button>
                         <span class="dash-tag ${isOut ? 'dash-tag-danger' : 'dash-tag-warn'}">${isOut ? 'Agotado' : 'Stock Bajo'}</span>
                     </div>
                 </div>
@@ -1306,17 +1306,6 @@ function updatePOSTotals(totalUSD, totalBs, itemCount, regularSubtotalUSD = tota
 
     const mobBadge = document.getElementById('posMobileCartBadge');
     if (mobBadge) mobBadge.innerText = itemCount;
-
-    const floatBadge = document.getElementById('floatingCartBadge');
-    if (floatBadge) floatBadge.innerText = itemCount;
-
-    const floatTotal = document.getElementById('floatingCartTotal');
-    if (floatTotal) floatTotal.innerText = `$${totalUSD.toFixed(2)} • Bs. ${totalBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-
-    const floatWrap = document.getElementById('posMobileFloatingCart');
-    if (floatWrap) {
-        floatWrap.style.display = (itemCount > 0) ? 'flex' : 'none';
-    }
 }
 
 function isProductOfferActive(item) {
@@ -5052,6 +5041,10 @@ function selectStationOption(stationId) {
             ? "Ingresa la contraseña de seguridad de Administrador para activar la estación MASTER:"
             : `Ingresa la contraseña para activar la estación ${u.name}:`;
     }
+    const emailInp = document.getElementById('inputStationEmail');
+    if (emailInp && typeof NovaUsers !== 'undefined' && NovaUsers.STATION_DEFAULT_EMAILS) {
+        emailInp.value = NovaUsers.STATION_DEFAULT_EMAILS[stationId] || '';
+    }
     if (pinInp) {
         pinInp.value = '';
         pinInp.placeholder = "Ingresa contraseña...";
@@ -5061,12 +5054,14 @@ function selectStationOption(stationId) {
     setTimeout(() => { if (pinInp) pinInp.focus(); }, 150);
 }
 
-function submitMasterPin() {
+async function submitMasterPin() {
+    const emailInp = document.getElementById('inputStationEmail');
     const pinInp = document.getElementById('inputMasterPin');
     const entered = pinInp ? pinInp.value.trim() : '';
     const targetStation = pendingStationSwitchId || 'MASTER';
+    const email = emailInp ? emailInp.value.trim() : ((typeof NovaUsers !== 'undefined' && NovaUsers.STATION_DEFAULT_EMAILS) ? NovaUsers.STATION_DEFAULT_EMAILS[targetStation] : '');
 
-    const res = NovaUsers.switchStation(targetStation, entered);
+    const res = await NovaUsers.switchStation(targetStation, email, entered);
     if (res.success) {
         closeModal('masterPinModal');
         if (pinInp) pinInp.value = '';

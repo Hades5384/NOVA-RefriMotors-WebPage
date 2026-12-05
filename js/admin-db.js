@@ -23,7 +23,6 @@ const NovaDB = (function () {
         tasaInterna: 1050,
         porcentajeUtilidad: 1.30,
         porcentajeIva: 1.16,
-        masterPin: "1005",
         empresa: {
             nombre: "NOVA RefriMotors",
             rif: "J504401994",
@@ -166,6 +165,7 @@ const NovaDB = (function () {
     }
 
     function _migrateProductDistinctNames() {
+        if (localStorage.getItem('nova_erp_migrated_names_v1') === '1') return;
         let inv = _read('inventory', {});
         const prods = (typeof products !== 'undefined' && Array.isArray(products)) ? products : [];
         if (prods.length === 0 || Object.keys(inv).length === 0) return;
@@ -184,8 +184,10 @@ const NovaDB = (function () {
         let modified = false;
         Object.keys(inv).forEach(id => {
             if (inv[id] && (inv[id].inhabilitado || inv[id].activo === false)) return;
+            const currentName = String(inv[id].name || '').trim();
             const cleanName = cleanMap[id];
-            if (cleanName && inv[id].name !== cleanName) {
+            // Solo rellenar si falta nombre o quedó igual al SKU; nunca sobrescribir nombres editados por el usuario
+            if (cleanName && (!currentName || currentName === id)) {
                 inv[id].name = cleanName;
                 modified = true;
             }
@@ -193,8 +195,9 @@ const NovaDB = (function () {
 
         if (modified) {
             _write('inventory', inv);
-            console.log('[NovaDB] Catálogo local actualizado a nombres distintivos.');
+            console.log('[NovaDB] Catálogo local inicializado con nombres distintivos.');
         }
+        localStorage.setItem('nova_erp_migrated_names_v1', '1');
     }
 
     function _syncInitialInventory() {
@@ -275,12 +278,7 @@ const NovaDB = (function () {
     // 2. MÉTODOS DE CONFIGURACIÓN Y TASAS
     // ==========================================
     function getSettings() {
-        const s = _read('settings', DEFAULT_SETTINGS);
-        if (!s.masterPin || s.masterPin === '1234') {
-            s.masterPin = '1005';
-            _write('settings', s);
-        }
-        return s;
+        return _read('settings', DEFAULT_SETTINGS);
     }
 
     function updateSettings(newSettings) {

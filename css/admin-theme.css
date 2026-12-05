@@ -3210,10 +3210,6 @@ body.erp-locked .erp-layout {
     display: none;
 }
 
-.pos-mobile-floating-cart {
-    display: none;
-}
-
 /* ==============================================================================
    DISEÑO RESPONSIVE AVANZADO: TABLETS (≤ 1024px)
    ============================================================================== */
@@ -3443,51 +3439,6 @@ body.erp-locked .erp-layout {
 
     .pos-container.mobile-show-ticket .pos-ticket-panel {
         display: flex !important;
-    }
-
-    /* Resumen Flotante Inferior en Catálogo */
-    .pos-mobile-floating-cart {
-        position: sticky;
-        bottom: 8px;
-        z-index: 50;
-        margin: 4px 6px 8px;
-        background: linear-gradient(135deg, #1e40af, #2563eb);
-        color: #ffffff;
-        border-radius: 12px;
-        padding: 10px 14px;
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        box-shadow: 0 4px 16px rgba(37, 99, 235, 0.4);
-        cursor: pointer;
-        font-size: 13px;
-        font-weight: 700;
-        flex-shrink: 0;
-    }
-
-    .floating-cart-left {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-    }
-
-    .floating-cart-badge {
-        background: #ffffff;
-        color: #2563eb;
-        width: 22px;
-        height: 22px;
-        border-radius: 50%;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        font-size: 11px;
-        font-weight: 800;
-    }
-
-    .floating-cart-total {
-        font-size: 12px;
-        font-weight: 700;
-        opacity: 0.95;
     }
 
     /* Grilla de Repuestos en Móvil */

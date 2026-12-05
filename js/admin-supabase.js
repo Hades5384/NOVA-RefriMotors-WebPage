@@ -84,9 +84,13 @@ const NovaSupabase = (function () {
         if (typeof window.supabase !== 'undefined' && cfg.url && cfg.key) {
             try {
                 _client = window.supabase.createClient(cfg.url, cfg.key, {
-                    auth: { persistSession: false }
+                    auth: {
+                        persistSession: true,
+                        autoRefreshToken: true,
+                        storage: window.sessionStorage
+                    }
                 });
-                console.log("[NovaSupabase] Cliente inicializado correctamente.");
+                console.log("[NovaSupabase] Cliente inicializado con sesión Auth.");
             } catch (err) {
                 console.warn("[NovaSupabase] Error al inicializar cliente:", err);
                 _client = null;
@@ -645,11 +649,16 @@ const NovaSupabase = (function () {
                     ? item.precioFinalUSD
                     : +(cost * (1 + util / 100) * (1 + ivaVal / 100)).toFixed(2)
             );
+            const rawImgs = Array.isArray(item.images) ? item.images.filter(u => typeof u === 'string' && !u.startsWith('data:')) : [];
+            const imgs = rawImgs.length > 0 ? rawImgs : [`productos/${item.id}.webp`];
             return {
                 id: item.id,
+                parent_id: item.parentId || null,
                 nombre: isDisabled ? '' : item.name,
                 categoria: item.category || 'General',
+                modelo: item.model || null,
                 descripcion: isDisabled ? null : (item.descripcionDetallada || item.description || null),
+                imagenes: isDisabled ? [] : imgs,
                 costo_compra: cost,
                 precio_novacliente: +finalPrice.toFixed(2),
                 specs: {
@@ -785,7 +794,8 @@ const NovaSupabase = (function () {
                         if (res.empresa.rif) payload.empresa_rif = res.empresa.rif;
                         if (res.empresa.telefono) payload.empresa_telefono = res.empresa.telefono;
                         if (res.empresa.direccion) payload.empresa_direccion = res.empresa.direccion;
-                        if (res.empresa.lema) payload.empresa_lema = res.empresa.lema;
+                        if (res.empresa.lema !== undefined) payload.empresa_lema = res.empresa.lema;
+                        if (res.empresa.email !== undefined) payload.empresa_email = res.empresa.email;
                     }
                     _enqueue('upsert', 'configuracion', payload);
                     if (_client && _isOnline) {
@@ -804,8 +814,19 @@ const NovaSupabase = (function () {
     // ==========================================
     let _lastSyncError = null;
 
+    async function _hasAuthenticatedSession() {
+        if (!_client || !_client.auth || typeof _client.auth.getSession !== 'function') return false;
+        try {
+            const { data } = await _client.auth.getSession();
+            return !!(data && data.session && data.session.access_token);
+        } catch (e) {
+            return false;
+        }
+    }
+
     async function processQueue() {
         if (!_client || !_isOnline || _isSyncing) return;
+        if (!(await _hasAuthenticatedSession())) return;
         const initialQueue = _getQueue();
         if (initialQueue.length === 0) {
             _lastSyncError = null;
@@ -1285,10 +1306,12 @@ const NovaSupabase = (function () {
         const detailedDesc = r.descripcion || '';
         const catalogCleanName = _findCleanCatalogName(r.id);
 
+        const remoteName = (r.nombre !== undefined && r.nombre !== null) ? String(r.nombre).trim() : '';
+
         return Object.assign({}, prevItem || {}, {
             id: r.id,
             parentId: r.parent_id || (prevItem ? prevItem.parentId : null),
-            name: catalogCleanName || r.nombre || (prevItem ? prevItem.name : r.id),
+            name: remoteName || catalogCleanName || (prevItem ? prevItem.name : r.id),
             descripcionDetallada: detailedDesc,
             description: detailedDesc,
             category: r.categoria || (prevItem ? prevItem.category : 'General'),
@@ -1331,7 +1354,9 @@ const NovaSupabase = (function () {
                 p.variants.forEach(v => {
                     if (inv[v.id]) {
                         const item = inv[v.id];
-                        if (!v.name || v.name === v.id) v.name = item.name;
+                        if (item.name !== undefined) v.name = item.name;
+                        v.inhabilitado = !!item.inhabilitado;
+                        v.activo = item.activo !== false;
                         v.descripcionDetallada = item.descripcionDetallada || '';
                         v.description = item.descripcionDetallada || '';
                         v.costoCompra = item.costoCompra;
@@ -1687,6 +1712,7 @@ const NovaSupabase = (function () {
     async function pullCloudUpdates() {
         if (!_client || !_isOnline || _isSyncing || _isPulling || _getQueue().length > 0) return false;
         if (typeof window.NovaDB === 'undefined') return false;
+        if (!(await _hasAuthenticatedSession())) return false;
 
         _isPulling = true;
         try {
@@ -1726,24 +1752,42 @@ const NovaSupabase = (function () {
                         cfgChanged = true;
                     }
 
-                    if (remoteCfg.empresa_nombre) {
-                        if (!localSettings.empresa) localSettings.empresa = {};
-                        if (localSettings.empresa.nombre !== remoteCfg.empresa_nombre) {
-                            localSettings.empresa.nombre = remoteCfg.empresa_nombre;
-                            cfgChanged = true;
-                        }
-                        if (remoteCfg.empresa_rif && localSettings.empresa.rif !== remoteCfg.empresa_rif) {
-                            localSettings.empresa.rif = remoteCfg.empresa_rif;
-                            cfgChanged = true;
-                        }
-                        if (remoteCfg.empresa_telefono && localSettings.empresa.telefono !== remoteCfg.empresa_telefono) {
-                            localSettings.empresa.telefono = remoteCfg.empresa_telefono;
-                            cfgChanged = true;
-                        }
-                        if (remoteCfg.empresa_direccion && localSettings.empresa.direccion !== remoteCfg.empresa_direccion) {
-                            localSettings.empresa.direccion = remoteCfg.empresa_direccion;
-                            cfgChanged = true;
-                        }
+                    const remoteUtil = parseFloat(remoteCfg.porcentaje_utilidad);
+                    if (!isNaN(remoteUtil) && remoteUtil > 0 && Math.abs(remoteUtil - (localSettings.porcentajeUtilidad || 0)) > 0.0001) {
+                        localSettings.porcentajeUtilidad = remoteUtil;
+                        cfgChanged = true;
+                    }
+
+                    const remoteIva = parseFloat(remoteCfg.porcentaje_iva);
+                    if (!isNaN(remoteIva) && remoteIva >= 1 && Math.abs(remoteIva - (localSettings.porcentajeIva || 0)) > 0.0001) {
+                        localSettings.porcentajeIva = remoteIva;
+                        cfgChanged = true;
+                    }
+
+                    if (!localSettings.empresa) localSettings.empresa = {};
+                    if (remoteCfg.empresa_nombre && localSettings.empresa.nombre !== remoteCfg.empresa_nombre) {
+                        localSettings.empresa.nombre = remoteCfg.empresa_nombre;
+                        cfgChanged = true;
+                    }
+                    if (remoteCfg.empresa_rif && localSettings.empresa.rif !== remoteCfg.empresa_rif) {
+                        localSettings.empresa.rif = remoteCfg.empresa_rif;
+                        cfgChanged = true;
+                    }
+                    if (remoteCfg.empresa_telefono && localSettings.empresa.telefono !== remoteCfg.empresa_telefono) {
+                        localSettings.empresa.telefono = remoteCfg.empresa_telefono;
+                        cfgChanged = true;
+                    }
+                    if (remoteCfg.empresa_direccion && localSettings.empresa.direccion !== remoteCfg.empresa_direccion) {
+                        localSettings.empresa.direccion = remoteCfg.empresa_direccion;
+                        cfgChanged = true;
+                    }
+                    if (remoteCfg.empresa_lema && localSettings.empresa.lema !== remoteCfg.empresa_lema) {
+                        localSettings.empresa.lema = remoteCfg.empresa_lema;
+                        cfgChanged = true;
+                    }
+                    if (remoteCfg.empresa_email && localSettings.empresa.email !== remoteCfg.empresa_email) {
+                        localSettings.empresa.email = remoteCfg.empresa_email;
+                        cfgChanged = true;
                     }
 
                     if (cfgChanged) {
@@ -2308,6 +2352,8 @@ const NovaSupabase = (function () {
         getLastError: () => _lastSyncError,
         processQueue,
         pullCloudUpdates,
+        syncNow: async () => { await processQueue(); return await pullCloudUpdates(); },
+        hasSession: _hasAuthenticatedSession,
         fetchPendingCounterOrders,
         markCounterOrderServed,
         seedFullCatalog,

@@ -2,25 +2,23 @@
  * ==============================================================================
  * NOVA REFRIMOTORS ERP - GESTOR DE USUARIOS Y ESTACIONES DE TRABAJO (admin-users.js)
  * ==============================================================================
- * Define los 4 usuarios del sistema y gestiona el control de acceso con contraseña obligatoria:
- * - MASTER: Computadora principal (PIN / Contraseña: "1005")
- * - VENTAS01: Mostrador 1 (Contraseña: "VENTAS01")
- * - VENTAS02: Mostrador 2 (Contraseña: "VENTAS02")
- * - VENTAS03: Mostrador 3 (Contraseña: "VENTAS03")
+ * Autenticación segura mediante Supabase Auth (JWT + app_metadata.role).
+ * Estaciones de trabajo soportadas:
+ * - MASTER: Caja Principal / Administrador (app_metadata.role = "admin")
+ * - VENTAS01..03: Mostrador (app_metadata.role = "seller")
+ * Sin contraseñas ni PINs hardcodeados en el código fuente.
  * ==============================================================================
  */
 
 const NovaUsers = (function () {
     const STORAGE_KEY_USER = 'nova_active_station';
     const STORAGE_KEY_AUTH = 'nova_auth_session';
-    const MASTER_DEFAULT_PIN = '1005';
 
-    // Contraseñas predeterminadas del sistema
-    const PASSWORDS = {
-        'MASTER': '1005',
-        'VENTAS01': 'VENTAS01',
-        'VENTAS02': 'VENTAS02',
-        'VENTAS03': 'VENTAS03'
+    const STATION_DEFAULT_EMAILS = {
+        'MASTER': 'master@novarefrimotors.com',
+        'VENTAS01': 'ventas01@novarefrimotors.com',
+        'VENTAS02': 'ventas02@novarefrimotors.com',
+        'VENTAS03': 'ventas03@novarefrimotors.com'
     };
 
     const SELLER_PERMISSIONS = {
@@ -82,15 +80,41 @@ const NovaUsers = (function () {
         }
     };
 
-    function init() {
-        if (!isAuthenticated()) {
-            showLoginGate();
-        } else {
-            hideLoginGate();
-            const current = getCurrentUser();
-            console.log(`[NovaUsers] Sesión autenticada en estación [${current.id}] - ${current.title}`);
-            applyPermissions();
+    function _getSupaClient() {
+        if (typeof window !== 'undefined' && window.NovaSupabase && typeof window.NovaSupabase.getClient === 'function') {
+            return window.NovaSupabase.getClient();
         }
+        return null;
+    }
+
+    async function init() {
+        const client = _getSupaClient();
+        if (client && client.auth && typeof client.auth.getSession === 'function') {
+            try {
+                const { data } = await client.auth.getSession();
+                const session = data && data.session;
+                if (session && session.user) {
+                    const meta = session.user.app_metadata || {};
+                    const stId = USERS[meta.station] ? meta.station : (meta.role === 'admin' ? 'MASTER' : (localStorage.getItem(STORAGE_KEY_USER) || 'VENTAS01'));
+                    sessionStorage.setItem(STORAGE_KEY_AUTH, JSON.stringify({
+                        stationId: stId,
+                        userName: USERS[stId].name,
+                        email: session.user.email || '',
+                        role: meta.role || USERS[stId].role,
+                        loginTime: Date.now()
+                    }));
+                    localStorage.setItem(STORAGE_KEY_USER, stId);
+                    hideLoginGate();
+                    applyPermissions();
+                    return;
+                }
+            } catch (e) {
+                console.warn('[NovaUsers] Error verificando sesión Supabase Auth:', e);
+            }
+        }
+
+        sessionStorage.removeItem(STORAGE_KEY_AUTH);
+        showLoginGate();
     }
 
     function isAuthenticated() {
@@ -104,72 +128,94 @@ const NovaUsers = (function () {
         }
     }
 
-    function verifyPassword(stationId, enteredPassword) {
-        if (!USERS[stationId]) return false;
-        const clean = (enteredPassword || '').trim();
-        if (stationId === 'MASTER') {
-            const masterPin = getMasterPin();
-            return clean === masterPin;
-        }
-        const expected = PASSWORDS[stationId] || stationId;
-        return clean.toUpperCase() === expected.toUpperCase();
-    }
-
-    function login(stationId, enteredPassword) {
+    async function login(stationId, emailOrPassword, maybePassword) {
         if (!USERS[stationId]) {
             return { success: false, message: "Estación de trabajo no válida." };
         }
 
-        if (!verifyPassword(stationId, enteredPassword)) {
+        const hasExplicitEmail = (typeof maybePassword === 'string');
+        const email = (hasExplicitEmail ? emailOrPassword : (STATION_DEFAULT_EMAILS[stationId] || '')).trim().toLowerCase();
+        const password = (hasExplicitEmail ? maybePassword : emailOrPassword) || '';
+
+        if (!email || !password) {
+            return { success: false, message: "Ingresa el correo y la contraseña de la estación." };
+        }
+
+        const client = _getSupaClient();
+        if (!client || !client.auth) {
+            return { success: false, message: "Servicio de autenticación no disponible. Verifica tu conexión a internet." };
+        }
+
+        try {
+            const { data, error } = await client.auth.signInWithPassword({ email, password });
+            if (error || !data || !data.user || !data.session) {
+                if (typeof NovaDB !== 'undefined' && NovaDB.logSecurityEvent) {
+                    NovaDB.logSecurityEvent({
+                        usuario: stationId,
+                        modulo: 'Control de Acceso',
+                        accion: 'Intento Fallido de Acceso',
+                        documento: email,
+                        detalles: `Ingreso denegado por Supabase Auth: ${error ? error.message : 'credenciales inválidas'}`,
+                        nivel: 'advertencia'
+                    });
+                }
+                return {
+                    success: false,
+                    message: "Correo o contraseña incorrectos en Supabase Auth."
+                };
+            }
+
+            const appMeta = data.user.app_metadata || {};
+            const jwtRole = appMeta.role || '';
+            if (stationId === 'MASTER' && jwtRole !== 'admin') {
+                await client.auth.signOut().catch(() => {});
+                return {
+                    success: false,
+                    message: "Este usuario no tiene rol de administrador (app_metadata.role = 'admin') para operar MASTER."
+                };
+            }
+
+            const resolvedStation = (appMeta.station && USERS[appMeta.station]) ? appMeta.station : stationId;
+            sessionStorage.setItem(STORAGE_KEY_AUTH, JSON.stringify({
+                stationId: resolvedStation,
+                userName: USERS[resolvedStation].name,
+                email: data.user.email || email,
+                role: jwtRole || USERS[resolvedStation].role,
+                loginTime: Date.now()
+            }));
+            localStorage.setItem(STORAGE_KEY_USER, resolvedStation);
+
             if (typeof NovaDB !== 'undefined' && NovaDB.logSecurityEvent) {
                 NovaDB.logSecurityEvent({
-                    usuario: stationId,
+                    usuario: resolvedStation,
                     modulo: 'Control de Acceso',
-                    accion: 'Intento Fallido de Acceso',
-                    documento: stationId,
-                    detalles: 'Ingreso denegado: contraseña incorrecta introducida',
-                    nivel: 'advertencia'
+                    accion: 'Inicio de Sesión Exitoso',
+                    documento: USERS[resolvedStation].title,
+                    detalles: `Autenticación JWT verificada (${data.user.email || email})`,
+                    nivel: 'info'
                 });
             }
-            return {
-                success: false,
-                message: stationId === 'MASTER'
-                    ? "Contraseña incorrecta para Administrador MASTER."
-                    : `Contraseña incorrecta para ${USERS[stationId].name}.`
-            };
+
+            hideLoginGate();
+            applyPermissions();
+
+            if (typeof window.NovaSupabase !== 'undefined' && typeof window.NovaSupabase.syncNow === 'function') {
+                Promise.resolve(window.NovaSupabase.syncNow()).catch(() => {});
+            }
+
+            const current = USERS[resolvedStation];
+            if (current.role === 'seller' && typeof currentView !== 'undefined' && currentView !== 'pos' && currentView !== 'customers') {
+                if (typeof navigateTo === 'function') navigateTo('pos');
+            }
+
+            return { success: true, user: current };
+        } catch (err) {
+            console.warn('[NovaUsers] Excepción en login Supabase Auth:', err);
+            return { success: false, message: "Error de red al autenticar con Supabase." };
         }
-
-        sessionStorage.setItem(STORAGE_KEY_AUTH, JSON.stringify({
-            stationId: stationId,
-            userName: USERS[stationId].name,
-            loginTime: Date.now()
-        }));
-        localStorage.setItem(STORAGE_KEY_USER, stationId);
-
-        if (typeof NovaDB !== 'undefined' && NovaDB.logSecurityEvent) {
-            NovaDB.logSecurityEvent({
-                usuario: stationId,
-                modulo: 'Control de Acceso',
-                accion: 'Inicio de Sesión Exitoso',
-                documento: USERS[stationId].title,
-                detalles: `Terminal autenticada para ${USERS[stationId].name}`,
-                nivel: 'info'
-            });
-        }
-
-        hideLoginGate();
-        applyPermissions();
-
-        // Si el vendedor actual estaba en una vista restringida, volver a POS
-        const current = USERS[stationId];
-        if (current.role === 'seller' && typeof currentView !== 'undefined' && currentView !== 'pos' && currentView !== 'customers') {
-            if (typeof navigateTo === 'function') navigateTo('pos');
-        }
-
-        return { success: true, user: current };
     }
 
-    function lockTerminal() {
+    async function lockTerminal() {
         const current = getCurrentUser();
         if (typeof NovaDB !== 'undefined' && NovaDB.logSecurityEvent && current) {
             NovaDB.logSecurityEvent({
@@ -182,6 +228,10 @@ const NovaUsers = (function () {
             });
         }
         sessionStorage.removeItem(STORAGE_KEY_AUTH);
+        const client = _getSupaClient();
+        if (client && client.auth && typeof client.auth.signOut === 'function') {
+            await client.auth.signOut().catch(() => {});
+        }
         showLoginGate();
     }
 
@@ -250,45 +300,8 @@ const NovaUsers = (function () {
         return !!(u && u.permissions && u.permissions[permissionKey]);
     }
 
-    function switchStation(stationId, enteredPassword = '') {
-        if (!USERS[stationId]) {
-            return { success: false, message: "Estación de trabajo no válida." };
-        }
-
-        if (!verifyPassword(stationId, enteredPassword)) {
-            return {
-                success: false,
-                message: stationId === 'MASTER'
-                    ? "Contraseña o PIN de Administrador incorrecto."
-                    : `Contraseña incorrecta para ${USERS[stationId].name}.`
-            };
-        }
-
-        localStorage.setItem(STORAGE_KEY_USER, stationId);
-        sessionStorage.setItem(STORAGE_KEY_AUTH, JSON.stringify({
-            stationId: stationId,
-            userName: USERS[stationId].name,
-            loginTime: Date.now()
-        }));
-
-        applyPermissions();
-
-        // Si el vendedor actual estaba en una vista restringida, volver a POS
-        const current = USERS[stationId];
-        if (current.role === 'seller' && typeof currentView !== 'undefined' && currentView !== 'pos' && currentView !== 'customers') {
-            if (typeof navigateTo === 'function') navigateTo('pos');
-        }
-
-        return { success: true, user: current };
-    }
-
-    function getMasterPin() {
-        try {
-            const settings = (typeof NovaDB !== 'undefined' && NovaDB.getSettings) ? NovaDB.getSettings() : {};
-            return settings.masterPin || MASTER_DEFAULT_PIN;
-        } catch (e) {
-            return MASTER_DEFAULT_PIN;
-        }
+    async function switchStation(stationId, emailOrPassword = '', maybePassword) {
+        return await login(stationId, emailOrPassword, maybePassword);
     }
 
     function applyPermissions() {
@@ -396,10 +409,9 @@ const NovaUsers = (function () {
 
     return {
         USERS,
-        PASSWORDS,
+        STATION_DEFAULT_EMAILS,
         init,
         isAuthenticated,
-        verifyPassword,
         login,
         lockTerminal,
         showLoginGate,
@@ -409,8 +421,7 @@ const NovaUsers = (function () {
         isSeller,
         hasPermission,
         switchStation,
-        applyPermissions,
-        getMasterPin
+        applyPermissions
     };
 })();
 
@@ -429,6 +440,11 @@ window.selectLoginStation = function(stationId) {
         }
     });
 
+    const emailInp = document.getElementById('loginEmailInput');
+    if (emailInp && NovaUsers.STATION_DEFAULT_EMAILS[stationId]) {
+        emailInp.value = NovaUsers.STATION_DEFAULT_EMAILS[stationId];
+    }
+
     const label = document.getElementById('loginSelectedStationLabel');
     const u = NovaUsers.USERS[stationId];
     if (label && u) {
@@ -437,7 +453,7 @@ window.selectLoginStation = function(stationId) {
 
     const hint = document.getElementById('loginPasswordHint');
     if (hint) {
-        hint.innerText = "Acceso protegido";
+        hint.innerText = "Supabase Auth";
     }
 
     const passInp = document.getElementById('loginPasswordInput');
@@ -453,13 +469,15 @@ window.selectLoginStation = function(stationId) {
     }
 };
 
-window.handleLoginGateSubmit = function(event) {
+window.handleLoginGateSubmit = async function(event) {
     if (event) event.preventDefault();
     const stationId = document.getElementById('loginSelectedStation') ? document.getElementById('loginSelectedStation').value : 'MASTER';
+    const emailInp = document.getElementById('loginEmailInput');
     const passInp = document.getElementById('loginPasswordInput');
+    const email = emailInp ? emailInp.value.trim() : (NovaUsers.STATION_DEFAULT_EMAILS[stationId] || '');
     const entered = passInp ? passInp.value.trim() : '';
 
-    const res = NovaUsers.login(stationId, entered);
+    const res = await NovaUsers.login(stationId, email, entered);
     if (res.success) {
         if (typeof showNovaAlert === 'function') {
             showNovaAlert({

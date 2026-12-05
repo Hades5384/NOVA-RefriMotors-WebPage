@@ -95,9 +95,10 @@
                     </button>
                 </div>
 
-                <!-- Formulario de Contraseña -->
+                <!-- Formulario de Contraseña (Correo oculto autocompletado para Supabase Auth) -->
                 <form class="erp-login-form" onsubmit="handleLoginGateSubmit(event)">
                     <input type="hidden" id="loginSelectedStation" value="MASTER">
+                    <input type="hidden" id="loginEmailInput" value="master@novarefrimotors.com">
 
                     <div class="login-form-group">
                         <div class="login-field-header">
@@ -598,16 +599,6 @@
 
                                 <div class="pos-items-grid" id="posItemsGrid">
                                     <!-- Ítems del catálogo generados por JS -->
-                                </div>
-
-                                <!-- RESUMEN FLOTANTE INFERIOR DE CARRITO EN MÓVILES -->
-                                <div class="pos-mobile-floating-cart" id="posMobileFloatingCart"
-                                    onclick="switchPOSMobileTab('ticket')" style="display:none;">
-                                    <div class="floating-cart-left">
-                                        <span class="floating-cart-badge" id="floatingCartBadge">0</span>
-                                        <span class="floating-cart-text">Ver Ticket de Venta</span>
-                                    </div>
-                                    <div class="floating-cart-total" id="floatingCartTotal">$0.00 • Bs. 0.00</div>
                                 </div>
 
                                 <div class="pos-catalog-footer" id="posCatalogFooter">
@@ -2936,8 +2927,9 @@
                     </div>
                     <p style="font-size: 13px; color: var(--text-muted); margin: 0;">Ingresa la contraseña para activar
                         esta estación de trabajo:</p>
+                    <input type="hidden" id="inputStationEmail" value="">
                     <input type="password" id="inputMasterPin" class="form-input" placeholder="Ingresa contraseña..."
-                        maxlength="20" style="text-align: center; font-size: 18px; letter-spacing: 2px;"
+                        maxlength="64" style="text-align: center; font-size: 18px; letter-spacing: 2px;"
                         onkeydown="if(event.key==='Enter') submitMasterPin()">
                 </div>
                 <div class="erp-modal-footer">
