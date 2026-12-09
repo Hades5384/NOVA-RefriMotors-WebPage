@@ -281,10 +281,95 @@ const NovaDB = (function () {
         return _read('settings', DEFAULT_SETTINGS);
     }
 
+    function _dateKeyFromTs(ts = Date.now()) {
+        const d = new Date(ts);
+        if (isNaN(d.getTime())) return '';
+        const y = d.getFullYear();
+        const m = String(d.getMonth() + 1).padStart(2, '0');
+        const day = String(d.getDate()).padStart(2, '0');
+        return `${y}-${m}-${day}`;
+    }
+
+    function _recordDailyRateSnapshot(tasaBCV, tasaInterna, ts = Date.now()) {
+        const key = _dateKeyFromTs(ts);
+        if (!key) return;
+        const hist = _read('rate_history', {});
+        hist[key] = {
+            tasaBCV: parseFloat(tasaBCV) || DEFAULT_SETTINGS.tasaBCV,
+            tasaInterna: parseFloat(tasaInterna) || DEFAULT_SETTINGS.tasaInterna,
+            ts
+        };
+        const keys = Object.keys(hist).sort();
+        while (keys.length > 400) {
+            const oldest = keys.shift();
+            if (oldest) delete hist[oldest];
+        }
+        _write('rate_history', hist);
+    }
+
+    function getRateHistory() {
+        return _read('rate_history', {});
+    }
+
+    function getRatesForDate(dateOrTs) {
+        const s = getSettings();
+        const fallback = {
+            tasaBCV: parseFloat(s.tasaBCV) || DEFAULT_SETTINGS.tasaBCV,
+            tasaInterna: parseFloat(s.tasaInterna) || DEFAULT_SETTINGS.tasaInterna,
+            source: 'vigente'
+        };
+        const targetKey = (typeof dateOrTs === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateOrTs))
+            ? dateOrTs
+            : _dateKeyFromTs(dateOrTs || Date.now());
+        if (!targetKey) return fallback;
+
+        const hist = getRateHistory();
+        if (hist[targetKey] && hist[targetKey].tasaBCV > 0) {
+            return {
+                tasaBCV: parseFloat(hist[targetKey].tasaBCV) || fallback.tasaBCV,
+                tasaInterna: parseFloat(hist[targetKey].tasaInterna) || fallback.tasaInterna,
+                source: 'historial'
+            };
+        }
+
+        // Buscar ventas o turnos de ese día exacto como respaldo histórico real
+        const sales = getSales().filter(sl => sl && sl.timestamp && _dateKeyFromTs(sl.timestamp) === targetKey && parseFloat(sl.tasaBCV) > 0);
+        if (sales.length > 0) {
+            return {
+                tasaBCV: parseFloat(sales[0].tasaBCV) || fallback.tasaBCV,
+                tasaInterna: fallback.tasaInterna,
+                source: 'ventas'
+            };
+        }
+
+        const shifts = getCashShifts().filter(sh => sh && (sh.fechaCierre || sh.fechaApertura) && _dateKeyFromTs(sh.fechaCierre || sh.fechaApertura) === targetKey && parseFloat(sh.tasaBCV) > 0);
+        if (shifts.length > 0) {
+            return {
+                tasaBCV: parseFloat(shifts[0].tasaBCV) || fallback.tasaBCV,
+                tasaInterna: fallback.tasaInterna,
+                source: 'turnos'
+            };
+        }
+
+        // Buscar la última tasa registrada antes de esa fecha
+        const priorKeys = Object.keys(hist).filter(k => k <= targetKey).sort();
+        if (priorKeys.length > 0) {
+            const k = priorKeys[priorKeys.length - 1];
+            return {
+                tasaBCV: parseFloat(hist[k].tasaBCV) || fallback.tasaBCV,
+                tasaInterna: parseFloat(hist[k].tasaInterna) || fallback.tasaInterna,
+                source: 'previa'
+            };
+        }
+
+        return fallback;
+    }
+
     function updateSettings(newSettings) {
         const current = getSettings();
         const updated = Object.assign({}, current, newSettings);
         _write('settings', updated);
+        _recordDailyRateSnapshot(updated.tasaBCV, updated.tasaInterna);
         return updated;
     }
 
@@ -294,6 +379,7 @@ const NovaDB = (function () {
         const s = getSettings();
         s.tasaBCV = rate;
         _write('settings', s);
+        _recordDailyRateSnapshot(s.tasaBCV, s.tasaInterna);
         return true;
     }
 
@@ -303,6 +389,7 @@ const NovaDB = (function () {
         const s = getSettings();
         s.tasaInterna = rate;
         _write('settings', s);
+        _recordDailyRateSnapshot(s.tasaBCV, s.tasaInterna);
         return true;
     }
 
@@ -1631,6 +1718,8 @@ const NovaDB = (function () {
         updateSettings,
         setTasaBCV,
         setTasaInterna,
+        getRateHistory,
+        getRatesForDate,
         getInventory,
         getStock,
         setStock,

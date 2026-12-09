@@ -5042,8 +5042,10 @@ function selectStationOption(stationId) {
             : `Ingresa la contraseña para activar la estación ${u.name}:`;
     }
     const emailInp = document.getElementById('inputStationEmail');
-    if (emailInp && typeof NovaUsers !== 'undefined' && NovaUsers.STATION_DEFAULT_EMAILS) {
-        emailInp.value = NovaUsers.STATION_DEFAULT_EMAILS[stationId] || '';
+    if (emailInp && typeof NovaUsers !== 'undefined' && NovaUsers.getStationEmail) {
+        const savedEmail = NovaUsers.getStationEmail(stationId);
+        emailInp.value = savedEmail;
+        emailInp.type = savedEmail ? 'hidden' : 'email';
     }
     if (pinInp) {
         pinInp.value = '';
@@ -5059,7 +5061,7 @@ async function submitMasterPin() {
     const pinInp = document.getElementById('inputMasterPin');
     const entered = pinInp ? pinInp.value.trim() : '';
     const targetStation = pendingStationSwitchId || 'MASTER';
-    const email = emailInp ? emailInp.value.trim() : ((typeof NovaUsers !== 'undefined' && NovaUsers.STATION_DEFAULT_EMAILS) ? NovaUsers.STATION_DEFAULT_EMAILS[targetStation] : '');
+    const email = emailInp ? emailInp.value.trim() : ((typeof NovaUsers !== 'undefined' && NovaUsers.getStationEmail) ? NovaUsers.getStationEmail(targetStation) : '');
 
     const res = await NovaUsers.switchStation(targetStation, email, entered);
     if (res.success) {

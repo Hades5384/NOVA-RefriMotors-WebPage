@@ -98,7 +98,9 @@
                 <!-- Formulario de Contraseña (Correo oculto autocompletado para Supabase Auth) -->
                 <form class="erp-login-form" onsubmit="handleLoginGateSubmit(event)">
                     <input type="hidden" id="loginSelectedStation" value="MASTER">
-                    <input type="hidden" id="loginEmailInput" value="master@novarefrimotors.com">
+                    <input type="hidden" id="loginEmailInput" class="form-input" value=""
+                        placeholder="Correo de la estación (primera vez en esta PC)..."
+                        autocomplete="username" style="margin-bottom: 10px;">
 
                     <div class="login-form-group">
                         <div class="login-field-header">
@@ -1507,7 +1509,7 @@
                                         <label style="font-size:11px; font-weight:700;">Publishable / Anon Key:</label>
                                         <input type="password" id="cfgSupabaseKey" class="form-input"
                                             style="font-size:12px; background:#f8fafc;" readonly
-                                            value="sb_publishable_4dLnKHj89ri1Z9qV0JE3mw_nRGLhxbE">
+                                            value="">
                                     </div>
                                     <div style="display:flex; flex-direction:column; gap:10px;">
                                         <button class="header-action-btn btn-primary-action"
@@ -2927,7 +2929,9 @@
                     </div>
                     <p style="font-size: 13px; color: var(--text-muted); margin: 0;">Ingresa la contraseña para activar
                         esta estación de trabajo:</p>
-                    <input type="hidden" id="inputStationEmail" value="">
+                    <input type="hidden" id="inputStationEmail" class="form-input" value=""
+                        placeholder="Correo de la estación (primera vez en esta PC)..."
+                        autocomplete="username" style="text-align: center; font-size: 13px; font-weight: 600;">
                     <input type="password" id="inputMasterPin" class="form-input" placeholder="Ingresa contraseña..."
                         maxlength="64" style="text-align: center; font-size: 18px; letter-spacing: 2px;"
                         onkeydown="if(event.key==='Enter') submitMasterPin()">
@@ -4096,12 +4100,17 @@
                             style="width:auto; padding:5px 12px; font-size:12px; font-weight:700; height:32px;"
                             id="reportModalPeriodSelect" onchange="NovaReports.setDateRangeInModal(this.value)">
                             <option value="hoy">Hoy</option>
-                            <option value="semana">Esta Semana</option>
-                            <option value="quincena">Esta Quincena</option>
+                            <option value="ayer">Solo Ayer</option>
+                            <option value="semana">Últimos 7 Días</option>
+                            <option value="quincena">Últimos 15 Días</option>
                             <option value="mes" selected>Este Mes</option>
                             <option value="anio">Año 2026</option>
                             <option value="todo">Todo el Historial</option>
+                            <option value="dia_especifico">Día en Específico...</option>
                         </select>
+                        <input type="date" id="reportModalSpecificDate" class="customer-input"
+                            style="display:none; width:auto; padding:4px 10px; font-size:12px; font-weight:700; height:32px;"
+                            onchange="NovaReports.setSpecificDateInModal(this.value)" title="Selecciona un día exacto">
                     </div>
                     <div style="display:flex; align-items:center; gap:8px;">
                         <button type="button" class="header-action-btn btn-secondary-action"

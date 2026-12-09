@@ -20,7 +20,8 @@ const NovaReports = (function () {
     let currentFilterCategory = 'all';
     let currentSearchTerm = '';
     let activeReportData = null;
-    let activeDateRange = 'mes'; // 'hoy' | 'semana' | 'quincena' | 'mes' | 'anio' | 'todo'
+    let activeDateRange = 'mes'; // 'hoy' | 'ayer' | 'semana' | 'quincena' | 'mes' | 'anio' | 'todo' | 'dia_especifico'
+    let activeSpecificDate = ''; // YYYY-MM-DD
 
     // ==========================================
     // CATÁLOGO DE REPORTES (26 REPORTES EN 6 ÁREAS)
@@ -552,18 +553,56 @@ const NovaReports = (function () {
         const container = document.getElementById('reportViewerContent');
         if (!modal || !container) return;
 
-        // Sincronizar el selector de período en el header del modal
+        // Sincronizar el selector de período y selector de día específico en el header del modal
         const periodSelect = document.getElementById('reportModalPeriodSelect');
         if (periodSelect) {
             periodSelect.value = activeDateRange;
         }
+        _syncSpecificDateInputUI();
 
         container.innerHTML = buildReportHTML(rep, data);
         modal.classList.add('active');
     }
 
+    function _getDefaultPastIsoDate(daysAgo = 1) {
+        const d = new Date();
+        d.setDate(d.getDate() - daysAgo);
+        const y = d.getFullYear();
+        const m = String(d.getMonth() + 1).padStart(2, '0');
+        const day = String(d.getDate()).padStart(2, '0');
+        return `${y}-${m}-${day}`;
+    }
+
+    function _syncSpecificDateInputUI() {
+        const dateInp = document.getElementById('reportModalSpecificDate');
+        if (!dateInp) return;
+        if (activeDateRange === 'dia_especifico') {
+            if (!activeSpecificDate) activeSpecificDate = _getDefaultPastIsoDate(1);
+            dateInp.value = activeSpecificDate;
+            dateInp.style.display = 'inline-block';
+        } else {
+            dateInp.style.display = 'none';
+        }
+    }
+
     function setDateRangeInModal(newRange) {
         activeDateRange = newRange;
+        if (activeDateRange === 'dia_especifico' && !activeSpecificDate) {
+            activeSpecificDate = _getDefaultPastIsoDate(1);
+        }
+        _syncSpecificDateInputUI();
+        if (activeReportData && activeReportData.report) {
+            openReportModal(activeReportData.report.id);
+        }
+    }
+
+    function setSpecificDateInModal(dateStr) {
+        if (!dateStr) return;
+        activeSpecificDate = dateStr;
+        activeDateRange = 'dia_especifico';
+        const periodSelect = document.getElementById('reportModalPeriodSelect');
+        if (periodSelect) periodSelect.value = 'dia_especifico';
+        _syncSpecificDateInputUI();
         if (activeReportData && activeReportData.report) {
             openReportModal(activeReportData.report.id);
         }
@@ -643,9 +682,10 @@ const NovaReports = (function () {
     }
 
     function buildReportHTML(rep, data) {
-        const settings = (typeof NovaDB !== 'undefined' && NovaDB.getSettings) ? NovaDB.getSettings() : { tasaBCV: 914.02 };
-        const tasa = settings.tasaBCV || 914.02;
+        const histRates = _resolveHistoricalRatesForRange(activeDateRange);
         const nowStr = new Date().toLocaleString('es-VE', { dateStyle: 'medium', timeStyle: 'short' });
+        const periodDisplay = data.periodStr || _formatPeriodLabel(activeDateRange);
+        const rateDisplay = data.rateMetaStr || histRates.rateLabel;
 
         // KPIs de cabecera
         let kpisHtml = '';
@@ -710,8 +750,8 @@ const NovaReports = (function () {
                     </div>
                     <div class="report-doc-header-right">
                         <h2 class="report-doc-main-title">${data.title}</h2>
-                        <span class="report-doc-period">Período: <b>${data.periodStr}</b></span>
-                        <span class="report-doc-meta">Tasa Oficial BCV: <b>Bs. ${tasa.toFixed(2)}</b> | Emisión: ${nowStr}</span>
+                        <span class="report-doc-period">Período: <b>${periodDisplay}</b></span>
+                        <span class="report-doc-meta">Tasa BCV: <b>${rateDisplay}</b> | Interna: <b>Bs. ${histRates.tasaInterna.toFixed(2)}</b> | Emisión: ${nowStr}</span>
                     </div>
                 </div>
 
@@ -768,8 +808,9 @@ const NovaReports = (function () {
             ? activeReportData.data
             : rep.generate(activeDateRange, _getReportCustomParam(rep.id));
 
-        const settings = (typeof NovaDB !== 'undefined' && NovaDB.getSettings) ? NovaDB.getSettings() : { tasaBCV: 914.02 };
-        const tasa = settings.tasaBCV || 914.02;
+        const histRates = _resolveHistoricalRatesForRange(activeDateRange);
+        const periodDisplay = data.periodStr || _formatPeriodLabel(activeDateRange);
+        const rateDisplay = data.rateMetaStr || histRates.rateLabel;
         const fechaEmision = new Date().toLocaleDateString('es-VE');
         const horaEmision = new Date().toLocaleTimeString('es-VE', { hour: '2-digit', minute: '2-digit', hour12: true });
         const colCount = Math.max(data.headers.length, 4);
@@ -872,7 +913,7 @@ const NovaReports = (function () {
                     </tr>
                     <tr>
                         <td colspan="${colCount}" style="background-color: #f8fafc; color: #475569; font-family: Calibri, Arial; font-size: 9pt; height: 18px; padding: 4px 12px; text-align: left; border-bottom: 1.5pt solid #003366;">
-                            Período Auditado: <b>${data.periodStr}</b> | Tasa Oficial BCV: <b>Bs. ${tasa.toFixed(2)}</b> | Fecha de Emisión: ${fechaEmision} ${horaEmision}
+                            Período Auditado: <b>${periodDisplay}</b> | Tasa BCV: <b>${rateDisplay}</b> | Tasa Interna: <b>Bs. ${histRates.tasaInterna.toFixed(2)}</b> | Emisión: ${fechaEmision} ${horaEmision}
                         </td>
                     </tr>
 
@@ -1174,22 +1215,138 @@ const NovaReports = (function () {
     function _getDateRangeLimit(rangeKey) {
         const now = new Date();
         const start = new Date();
+        const end = new Date();
         start.setHours(0, 0, 0, 0);
+        end.setHours(23, 59, 59, 999);
+        let isSingleDay = false;
+        let dateKey = '';
+
+        const toDateKey = (d) => {
+            const y = d.getFullYear();
+            const m = String(d.getMonth() + 1).padStart(2, '0');
+            const day = String(d.getDate()).padStart(2, '0');
+            return `${y}-${m}-${day}`;
+        };
 
         if (rangeKey === 'hoy') {
-            // Hoy
+            isSingleDay = true;
+            dateKey = toDateKey(start);
+        } else if (rangeKey === 'ayer') {
+            start.setDate(now.getDate() - 1);
+            end.setTime(start.getTime());
+            end.setHours(23, 59, 59, 999);
+            isSingleDay = true;
+            dateKey = toDateKey(start);
+        } else if (rangeKey === 'dia_especifico') {
+            const targetStr = activeSpecificDate || _getDefaultPastIsoDate(1);
+            const parts = String(targetStr).split('-');
+            if (parts.length === 3) {
+                const y = parseInt(parts[0], 10);
+                const m = parseInt(parts[1], 10) - 1;
+                const d = parseInt(parts[2], 10);
+                start.setFullYear(y, m, d);
+                start.setHours(0, 0, 0, 0);
+                end.setFullYear(y, m, d);
+                end.setHours(23, 59, 59, 999);
+                dateKey = targetStr;
+            }
+            isSingleDay = true;
         } else if (rangeKey === 'semana') {
             start.setDate(now.getDate() - 7);
         } else if (rangeKey === 'quincena') {
             start.setDate(now.getDate() - 15);
         } else if (rangeKey === 'mes') {
-            start.setDate(1); // Primer día del mes
+            start.setDate(1);
         } else if (rangeKey === 'anio') {
-            start.setMonth(0, 1); // 1 de enero
+            start.setMonth(0, 1);
         } else {
-            start.setFullYear(2020, 0, 1); // Todo
+            start.setFullYear(2020, 0, 1);
         }
-        return { startTimestamp: start.getTime(), endTimestamp: now.getTime() };
+        return { startTimestamp: start.getTime(), endTimestamp: end.getTime(), isSingleDay, dateKey };
+    }
+
+    function _formatPeriodLabel(rangeKey) {
+        const { startTimestamp, isSingleDay } = _getDateRangeLimit(rangeKey);
+        const fmt = (ts) => new Date(ts).toLocaleDateString('es-VE');
+        if (rangeKey === 'hoy') return `Hoy (${fmt(startTimestamp)})`;
+        if (rangeKey === 'ayer') return `Solo Ayer (${fmt(startTimestamp)})`;
+        if (rangeKey === 'dia_especifico') return `Día Específico: ${fmt(startTimestamp)}`;
+        if (rangeKey === 'semana') return 'Últimos 7 Días';
+        if (rangeKey === 'quincena') return 'Últimos 15 Días';
+        if (rangeKey === 'mes') return 'Mes en Curso';
+        if (rangeKey === 'anio') return `Año ${new Date().getFullYear()}`;
+        return 'Histórico Completo';
+    }
+
+    function _resolveRecordTimestamp(rec) {
+        if (!rec || typeof rec !== 'object') return 0;
+        if (typeof rec.timestamp === 'number' && rec.timestamp > 0) return rec.timestamp;
+        if (rec.fechaCierre) {
+            const t = new Date(rec.fechaCierre).getTime();
+            if (!isNaN(t) && t > 0) return t;
+        }
+        if (rec.fechaApertura) {
+            const t = new Date(rec.fechaApertura).getTime();
+            if (!isNaN(t) && t > 0) return t;
+        }
+        return _safeParseDateTs(rec.fechaStr || rec.fecha || rec.created_at || '');
+    }
+
+    function _isRecordInDateRange(rec, rangeKey) {
+        if (!rec) return false;
+        if (rangeKey === 'todo') return true;
+        const { startTimestamp, endTimestamp } = _getDateRangeLimit(rangeKey);
+        const ts = _resolveRecordTimestamp(rec);
+        if (!ts) return false;
+        return ts >= startTimestamp && ts <= endTimestamp;
+    }
+
+    function _resolveHistoricalRatesForRange(rangeKey) {
+        const settings = (typeof NovaDB !== 'undefined' && NovaDB.getSettings) ? NovaDB.getSettings() : { tasaBCV: 914.02, tasaInterna: 1050 };
+        const fallbackBcv = parseFloat(settings.tasaBCV) || 914.02;
+        const fallbackInt = parseFloat(settings.tasaInterna) || 1050;
+        const { startTimestamp, endTimestamp, dateKey, isSingleDay } = _getDateRangeLimit(rangeKey);
+
+        // 1. Buscar tasas reales en ventas del rango
+        const allSales = (typeof NovaDB !== 'undefined' && NovaDB.getSales) ? NovaDB.getSales() : [];
+        const rangeRates = allSales
+            .filter(s => s && !s.anulada && s.timestamp >= startTimestamp && s.timestamp <= endTimestamp && parseFloat(s.tasaBCV) > 0)
+            .map(s => parseFloat(s.tasaBCV));
+
+        // 2. Complementar con turnos de caja del rango
+        const shifts = (typeof NovaDB !== 'undefined' && NovaDB.getCashShifts) ? NovaDB.getCashShifts() : [];
+        shifts.forEach(sh => {
+            if (sh && parseFloat(sh.tasaBCV) > 0 && _isRecordInDateRange(sh, rangeKey)) {
+                rangeRates.push(parseFloat(sh.tasaBCV));
+            }
+        });
+
+        // 3. Consultar historial diario de tasas en NovaDB (si es día específico o como respaldo)
+        const targetDateKey = dateKey || (() => {
+            const d = new Date(endTimestamp);
+            return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+        })();
+        const histInfo = (typeof NovaDB !== 'undefined' && NovaDB.getRatesForDate)
+            ? NovaDB.getRatesForDate(targetDateKey)
+            : { tasaBCV: fallbackBcv, tasaInterna: fallbackInt, source: 'vigente' };
+
+        if (rangeRates.length > 0) {
+            const minR = Math.min(...rangeRates);
+            const maxR = Math.max(...rangeRates);
+            const avgR = rangeRates.reduce((a, b) => a + b, 0) / rangeRates.length;
+            const label = Math.abs(maxR - minR) < 0.01
+                ? `Bs. ${avgR.toFixed(2)}`
+                : (isSingleDay ? `Bs. ${avgR.toFixed(2)}` : `Bs. ${minR.toFixed(2)} – ${maxR.toFixed(2)} (Prom: ${avgR.toFixed(2)})`);
+            return { tasaBCV: avgR, tasaInterna: histInfo.tasaInterna || fallbackInt, rateLabel: label, source: 'operaciones' };
+        }
+
+        const tag = (isSingleDay && histInfo.source === 'vigente') ? ' (Ref. vigente)' : '';
+        return {
+            tasaBCV: histInfo.tasaBCV || fallbackBcv,
+            tasaInterna: histInfo.tasaInterna || fallbackInt,
+            rateLabel: `Bs. ${(histInfo.tasaBCV || fallbackBcv).toFixed(2)}${tag}`,
+            source: histInfo.source
+        };
     }
 
     function _escAttr(v) {
@@ -1257,10 +1414,8 @@ const NovaReports = (function () {
 
     function _getFilteredSales(rangeKey, includeAnuladas = false, includePresupuestos = false) {
         const rawSales = (typeof NovaDB !== 'undefined' && NovaDB.getSales) ? NovaDB.getSales() : [];
-        const { startTimestamp } = _getDateRangeLimit(rangeKey);
         return rawSales.filter(s => {
-            const timeMatch = (s.timestamp || 0) >= startTimestamp || !s.timestamp;
-            if (!timeMatch) return false;
+            if (!_isRecordInDateRange(s, rangeKey)) return false;
             if (!includePresupuestos && s.tipoDocumento === 'presupuesto') return false;
             if (!includeAnuladas && s.anulada) return false;
             return true;
@@ -1278,8 +1433,8 @@ const NovaReports = (function () {
     // 1. Libro de Ventas (IVA) - Sin IGTF
     function generateLibroVentas(rangeKey) {
         const sales = _getFilteredSales(rangeKey, true);
-        const settings = (typeof NovaDB !== 'undefined' && NovaDB.getSettings) ? NovaDB.getSettings() : { tasaBCV: 914.02 };
-        const tasa = settings.tasaBCV || 914.02;
+        const histRates = _resolveHistoricalRatesForRange(rangeKey);
+        const tasa = histRates.tasaBCV || 914.02;
         if (typeof window !== 'undefined') window._reportSalesCache = window._reportSalesCache || {};
 
         let totalBaseUSD = 0;
@@ -1341,7 +1496,7 @@ const NovaReports = (function () {
 
         return {
             title: "LIBRO LEGAL DE VENTAS (FORMATO SENIAT)",
-            periodStr: rangeKey === 'mes' ? 'Mes en Curso' : (rangeKey === 'quincena' ? 'Última Quincena' : 'Período Seleccionado'),
+            periodStr: _formatPeriodLabel(rangeKey),
             kpis: [
                 { label: "Documentos Emitidos", value: sales.length, sub: "Facturas y Tickets" },
                 { label: "Base Imponible Total", value: `Bs. ${totalBaseBs.toLocaleString('es-VE', { maximumFractionDigits: 2 })}`, sub: `$${totalBaseUSD.toFixed(2)} USD` },
@@ -1362,9 +1517,10 @@ const NovaReports = (function () {
 
     // 2. Libro de Compras (IVA)
     function generateLibroCompras(rangeKey) {
-        const purchases = (typeof NovaDB !== 'undefined' && NovaDB.getPurchases) ? NovaDB.getPurchases() : [];
-        const settings = (typeof NovaDB !== 'undefined' && NovaDB.getSettings) ? NovaDB.getSettings() : { tasaBCV: 914.02 };
-        const tasa = settings.tasaBCV || 914.02;
+        const rawPurchases = (typeof NovaDB !== 'undefined' && NovaDB.getPurchases) ? NovaDB.getPurchases() : [];
+        const purchases = rawPurchases.filter(p => _isRecordInDateRange(p, rangeKey));
+        const histRates = _resolveHistoricalRatesForRange(rangeKey);
+        const tasa = histRates.tasaBCV || 914.02;
 
         let totalBaseUSD = 0;
         let totalBaseBs = 0;
@@ -1378,8 +1534,9 @@ const NovaReports = (function () {
             const provName = p.proveedorNombre || "Proveedor Distribuidor";
             const provRif = p.proveedorRif || "J-00000000";
 
+            const pTasa = parseFloat(p.tasaBCV) || tasa;
             const totalUSD = parseFloat(p.totalUSD) || 0;
-            const totalBs = parseFloat(p.totalBs) || (totalUSD * tasa);
+            const totalBs = parseFloat(p.totalBs) || (totalUSD * pTasa);
             const baseBs = totalBs / 1.16;
             const ivaBs = totalBs - baseBs;
 
@@ -1402,7 +1559,7 @@ const NovaReports = (function () {
 
         return {
             title: "LIBRO LEGAL DE COMPRAS (CRÉDITO FISCAL IVA)",
-            periodStr: "Mes en Curso",
+            periodStr: _formatPeriodLabel(rangeKey),
             kpis: [
                 { label: "Compras Registradas", value: purchases.length, sub: "Facturas de Proveedor" },
                 { label: "Base Imponible Compras", value: `Bs. ${totalBaseBs.toLocaleString('es-VE', { maximumFractionDigits: 2 })}`, sub: `$${totalBaseUSD.toFixed(2)} USD` },
@@ -1422,10 +1579,11 @@ const NovaReports = (function () {
 
     // 3. Retenciones de IVA e ISLR
     function generateRetencionesReport(rangeKey) {
-        const purchases = (typeof NovaDB !== 'undefined' && NovaDB.getPurchases) ? NovaDB.getPurchases() : [];
+        const rawPurchases = (typeof NovaDB !== 'undefined' && NovaDB.getPurchases) ? NovaDB.getPurchases() : [];
+        const purchases = rawPurchases.filter(p => _isRecordInDateRange(p, rangeKey));
         const sales = _getFilteredSales(rangeKey);
-        const settings = (typeof NovaDB !== 'undefined' && NovaDB.getSettings) ? NovaDB.getSettings() : { tasaBCV: 914.02 };
-        const tasa = settings.tasaBCV || 914.02;
+        const histRates = _resolveHistoricalRatesForRange(rangeKey);
+        const tasa = histRates.tasaBCV || 914.02;
 
         const rows = [];
         let totalBaseBs = 0;
@@ -1437,7 +1595,8 @@ const NovaReports = (function () {
             const retISLR = parseFloat(p.retencionISLR || 0);
             if (retIVA > 0 || retISLR > 0) {
                 idxCount++;
-                const totalBs = p.totalBs || ((p.totalUSD || 0) * tasa);
+                const pTasa = parseFloat(p.tasaBCV) || tasa;
+                const totalBs = p.totalBs || ((p.totalUSD || 0) * pTasa);
                 const baseBs = totalBs / 1.16;
                 const ivaBs = totalBs - baseBs;
                 const retBs = retIVA + retISLR;
@@ -1500,7 +1659,7 @@ const NovaReports = (function () {
 
         return {
             title: "RELACIÓN DE COMPROBANTES DE RETENCIÓN DE IVA E ISLR",
-            periodStr: rangeKey === 'quincena' ? 'Quincena Fiscal Activa' : 'Período Activo',
+            periodStr: _formatPeriodLabel(rangeKey),
             kpis: [
                 { label: "Comprobantes Registrados", value: `${idxCount}`, sub: `${purchases.length} compras / ${sales.length} ventas evaluadas` },
                 { label: "Total IVA Retenido", value: `Bs. ${totalRetenidoBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, highlight: 'text-primary', sub: "Enterado / Aplicado" },
@@ -1519,9 +1678,10 @@ const NovaReports = (function () {
 
     // 4. Cortes Z y X de Caja Fiscal
     function generateCortesZX(rangeKey) {
-        const shifts = (typeof NovaDB !== 'undefined' && NovaDB.getCashShifts) ? NovaDB.getCashShifts() : [];
-        const settings = (typeof NovaDB !== 'undefined' && NovaDB.getSettings) ? NovaDB.getSettings() : { tasaBCV: 914.02 };
-        const tasa = settings.tasaBCV || 914.02;
+        const rawShifts = (typeof NovaDB !== 'undefined' && NovaDB.getCashShifts) ? NovaDB.getCashShifts() : [];
+        const shifts = rawShifts.filter(s => _isRecordInDateRange(s, rangeKey));
+        const histRates = _resolveHistoricalRatesForRange(rangeKey);
+        const tasa = histRates.tasaBCV || 914.02;
         let totalAcumUSD = 0;
         let totalAcumBs = 0;
 
@@ -1530,8 +1690,9 @@ const NovaReports = (function () {
             const cajero = s.usuario || "Caja Principal";
             const est = s.estacion || "Mostrador";
             const fecha = s.fechaApertura ? new Date(s.fechaApertura).toLocaleDateString('es-VE') : new Date().toLocaleDateString('es-VE');
+            const sTasa = parseFloat(s.tasaBCV) || tasa;
             const totalUSD = s.totalesPorMetodo ? Object.values(s.totalesPorMetodo).reduce((a, b) => a + _extractMethodAmount(b, 'totalUSD'), 0) : 0;
-            const totalBs = s.totalesPorMetodo ? Object.values(s.totalesPorMetodo).reduce((a, b) => a + (_extractMethodAmount(b, 'totalBs') || (_extractMethodAmount(b, 'totalUSD') * tasa)), 0) : (totalUSD * tasa);
+            const totalBs = s.totalesPorMetodo ? Object.values(s.totalesPorMetodo).reduce((a, b) => a + (_extractMethodAmount(b, 'totalBs') || (_extractMethodAmount(b, 'totalUSD') * sTasa)), 0) : (totalUSD * sTasa);
 
             totalAcumUSD += totalUSD;
             totalAcumBs += totalBs;
@@ -1552,7 +1713,7 @@ const NovaReports = (function () {
 
         return {
             title: "HISTORIAL DE REPORTES FISCALES: CORTES Z (DIARIOS) Y CONSULTAS X",
-            periodStr: "Jornadas Fiscales",
+            periodStr: _formatPeriodLabel(rangeKey),
             kpis: [
                 { label: "Reportes Z Emitidos", value: shifts.filter(s => s.estado === 'cerrada').length, sub: "Caja Fiscal Mostrador" },
                 { label: "Cortes Registrados", value: rows.length, sub: "Turnos auditados" },
@@ -1571,10 +1732,11 @@ const NovaReports = (function () {
 
     // 5. Reporte de Memoria Fiscal
     function generateMemoriaFiscal(rangeKey) {
-        const shifts = (typeof NovaDB !== 'undefined' && NovaDB.getCashShifts) ? NovaDB.getCashShifts() : [];
-        const allSales = _getFilteredSales('todo', false);
-        const settings = (typeof NovaDB !== 'undefined' && NovaDB.getSettings) ? NovaDB.getSettings() : { tasaBCV: 914.02 };
-        const tasa = settings.tasaBCV || 914.02;
+        const rawShifts = (typeof NovaDB !== 'undefined' && NovaDB.getCashShifts) ? NovaDB.getCashShifts() : [];
+        const shifts = rawShifts.filter(sh => _isRecordInDateRange(sh, rangeKey));
+        const allSales = _getFilteredSales(rangeKey, false);
+        const histRates = _resolveHistoricalRatesForRange(rangeKey);
+        const tasa = histRates.tasaBCV || 914.02;
 
         const rows = [];
         let totalBrutoUSD = 0;
@@ -1600,8 +1762,9 @@ const NovaReports = (function () {
                         shBrutoBs += b;
                     });
                 } else if (sh.totalesPorMetodo) {
+                    const shTasa = parseFloat(sh.tasaBCV) || tasa;
                     shBrutoUSD = Object.values(sh.totalesPorMetodo).reduce((a, b) => a + _extractMethodAmount(b, 'totalUSD'), 0);
-                    shBrutoBs = Object.values(sh.totalesPorMetodo).reduce((a, b) => a + (_extractMethodAmount(b, 'totalBs') || (_extractMethodAmount(b, 'totalUSD') * tasa)), 0);
+                    shBrutoBs = Object.values(sh.totalesPorMetodo).reduce((a, b) => a + (_extractMethodAmount(b, 'totalBs') || (_extractMethodAmount(b, 'totalUSD') * shTasa)), 0);
                 }
 
                 const shBaseBs = shBrutoBs / 1.16;
@@ -1657,7 +1820,7 @@ const NovaReports = (function () {
 
         return {
             title: "AUDITORÍA DE MEMORIA FISCAL ACUMULADA",
-            periodStr: "Histórico Inalterable " + new Date().getFullYear(),
+            periodStr: _formatPeriodLabel(rangeKey),
             kpis: [
                 { label: "Serial Fiscal", value: "NOV-J504401994", sub: "Memoria Fiscal ERP" },
                 { label: "Total Reportes Z", value: `${rows.length} Cierres`, sub: "Sin saltos de secuencia" },
@@ -1715,9 +1878,13 @@ const NovaReports = (function () {
 
     // 7. Arqueo y Cierre de Caja
     function generateArqueoCajaReport(rangeKey) {
-        const shifts = (typeof NovaDB !== 'undefined' && NovaDB.getCashShifts) ? NovaDB.getCashShifts() : [];
+        const rawShifts = (typeof NovaDB !== 'undefined' && NovaDB.getCashShifts) ? NovaDB.getCashShifts() : [];
+        const shifts = rawShifts.filter(s => _isRecordInDateRange(s, rangeKey));
         const active = (typeof NovaDB !== 'undefined' && NovaDB.getActiveShift) ? NovaDB.getActiveShift() : null;
-        const targetShift = active || (shifts.length > 0 ? shifts[0] : null);
+        const activeMatches = active && _isRecordInDateRange(active, rangeKey);
+        const targetShift = (rangeKey === 'hoy' || rangeKey === 'todo')
+            ? (active || (shifts.length > 0 ? shifts[0] : null))
+            : (activeMatches ? active : (shifts.length > 0 ? shifts[0] : null));
 
         let efUsd = 0, efBs = 0, ptBs = 0, pmBs = 0, bioBs = 0, zlUsd = 0;
         if (targetShift && targetShift.totalesPorMetodo) {
@@ -1776,7 +1943,7 @@ const NovaReports = (function () {
 
         return {
             title: "ARQUEO Y CIERRE DE CAJA POR TURNO Y CAJERO",
-            periodStr: targetShift ? `Turno ${targetShift.id || 'Activo'}` : "Sin Turnos Registrados",
+            periodStr: targetShift ? `${_formatPeriodLabel(rangeKey)} — Turno ${targetShift.id || 'Activo'}` : `${_formatPeriodLabel(rangeKey)} — Sin Turnos`,
             kpis: [
                 { label: "Efectivo USD en Caja", value: `$${efUsd.toFixed(2)}`, highlight: 'text-success', sub: "Físico contado" },
                 { label: "Efectivo Bs en Caja", value: `Bs. ${efBs.toFixed(2)}`, sub: "Billetes y cambio" },
@@ -1851,7 +2018,7 @@ const NovaReports = (function () {
 
         return {
             title: "CONCILIACIÓN DE VENTAS POR MÉTODO DE PAGO Y TASA BCV",
-            periodStr: rangeKey === 'mes' ? 'Mes en Curso' : 'Período Activo',
+            periodStr: _formatPeriodLabel(rangeKey),
             kpis: [
                 { label: "Total Recaudado USD", value: `$${grandTotalUSD.toFixed(2)}`, sub: "Ventas reales" },
                 { label: "Total Recaudado Bs", value: `Bs. ${grandTotalBs.toLocaleString('es-VE', { maximumFractionDigits: 2 })}`, sub: "En bolívares" },
@@ -1919,9 +2086,8 @@ const NovaReports = (function () {
 
     // 10. Auditoría de Anulaciones y Cambios de Mercancía
     function generateAnulacionesReport(rangeKey) {
-        const settings = (typeof NovaDB !== 'undefined' && NovaDB.getSettings) ? NovaDB.getSettings() : { tasaBCV: 917.78 };
-        const tasa = parseFloat(settings.tasaBCV) || 917.78;
-        const { startTimestamp } = _getDateRangeLimit(rangeKey);
+        const histRates = _resolveHistoricalRatesForRange(rangeKey);
+        const tasa = parseFloat(histRates.tasaBCV) || 917.78;
 
         const voidLogs = (typeof NovaDB !== 'undefined' && NovaDB.getVoidSales) ? NovaDB.getVoidSales() : [];
         const exchanges = (typeof NovaDB !== 'undefined' && NovaDB.getProductExchanges) ? NovaDB.getProductExchanges() : [];
@@ -1952,8 +2118,8 @@ const NovaReports = (function () {
             }
         });
 
-        const filteredVoids = Array.from(allVoidsMap.values()).filter(v => (v.timestamp || 0) >= startTimestamp || !v.timestamp);
-        const filteredExchanges = exchanges.filter(ex => (ex.timestamp || 0) >= startTimestamp || !ex.timestamp);
+        const filteredVoids = Array.from(allVoidsMap.values()).filter(v => _isRecordInDateRange(v, rangeKey));
+        const filteredExchanges = exchanges.filter(ex => _isRecordInDateRange(ex, rangeKey));
 
         let totalMontoAnuladoUSD = 0;
         let totalMontoAnuladoBs = 0;
@@ -2007,7 +2173,7 @@ const NovaReports = (function () {
 
         return {
             title: "AUDITORÍA DE FACTURAS ANULADAS Y CAMBIOS DE MERCANCÍA",
-            periodStr: rangeKey === 'mes' ? 'Mes en Curso' : (rangeKey === 'quincena' ? 'Última Quincena' : 'Período Seleccionado'),
+            periodStr: _formatPeriodLabel(rangeKey),
             kpis: [
                 { label: "Facturas Anuladas", value: filteredVoids.length.toString(), sub: "Documentos reversados" },
                 { label: "Cambios de Repuestos", value: filteredExchanges.length.toString(), sub: "Canjes de mostrador" },
@@ -2432,7 +2598,8 @@ const NovaReports = (function () {
 
     // 11. Kardex de Inventario
     function generateKardexReport(rangeKey) {
-        const logs = (typeof NovaDB !== 'undefined' && NovaDB.getStockLogs) ? NovaDB.getStockLogs() : [];
+        const rawLogs = (typeof NovaDB !== 'undefined' && NovaDB.getStockLogs) ? NovaDB.getStockLogs() : [];
+        const logs = rawLogs.filter(l => _isRecordInDateRange(l, rangeKey));
         const inv = (typeof NovaDB !== 'undefined' && NovaDB.getInventory) ? NovaDB.getInventory() : {};
 
         let totalEntradas = 0;
@@ -2463,7 +2630,7 @@ const NovaReports = (function () {
 
         return {
             title: "KARDEX CRONOLÓGICO DE INVENTARIO (MOVIMIENTOS DE ALMACÉN)",
-            periodStr: "Historial de Movimientos",
+            periodStr: _formatPeriodLabel(rangeKey),
             kpis: [
                 { label: "Movimientos Registrados", value: `${rows.length}`, sub: "Kardex de almacén" },
                 { label: "Total Entradas (+)", value: `+${totalEntradas} unid.`, highlight: 'text-success', sub: "Compras / Altas / Ajustes" },
@@ -2565,7 +2732,8 @@ const NovaReports = (function () {
 
     // 13. Ajustes y Mermas
     function generateMermasAjustes(rangeKey) {
-        const logs = (typeof NovaDB !== 'undefined' && NovaDB.getStockLogs) ? NovaDB.getStockLogs() : [];
+        const rawLogs = (typeof NovaDB !== 'undefined' && NovaDB.getStockLogs) ? NovaDB.getStockLogs() : [];
+        const logs = rawLogs.filter(l => _isRecordInDateRange(l, rangeKey));
         const inv = (typeof NovaDB !== 'undefined' && NovaDB.getInventory) ? NovaDB.getInventory() : {};
 
         const mermaLogs = logs.filter(l => {
@@ -2610,7 +2778,7 @@ const NovaReports = (function () {
 
         return {
             title: "REPORTE DE AJUSTES, MERMAS Y BAJAS DE STOCK JUSTIFICADAS",
-            periodStr: "Auditoría de Almacén",
+            periodStr: _formatPeriodLabel(rangeKey),
             kpis: [
                 { label: "Mermas / Ajustes Registrados", value: `${mermaLogs.length} Casos`, sub: mermaLogs.length === 0 ? "Sin impacto" : "Movimientos manuales" },
                 { label: "Costo de Pérdida / Baja", value: `$${totalPerdidaUSD.toFixed(2)} USD`, highlight: totalPerdidaUSD === 0 ? 'text-success' : 'text-danger' },
@@ -2755,7 +2923,7 @@ const NovaReports = (function () {
 
         return {
             title: "ÓRDENES DE SERVICIO TÉCNICO: ABIERTAS, ENTREGADAS Y FACTURADAS",
-            periodStr: rangeKey === 'mes' ? 'Mes en Curso' : 'Período Activo',
+            periodStr: _formatPeriodLabel(rangeKey),
             kpis: [
                 { label: "Órdenes Abiertas", value: `${openCount} Pendientes`, highlight: openCount === 0 ? 'text-success' : 'text-warning', sub: "En taller / espera" },
                 { label: "Órdenes Facturadas", value: `${billedCount} Listas`, highlight: 'text-success' },
@@ -2906,7 +3074,7 @@ const NovaReports = (function () {
 
         return {
             title: "ANÁLISIS DE RENTABILIDAD Y MARGEN BRUTO POR PRODUCTO Y SERVICIO",
-            periodStr: rangeKey === 'mes' ? 'Mes en Curso' : 'Período Activo',
+            periodStr: _formatPeriodLabel(rangeKey),
             kpis: [
                 { label: "Repuestos Vendidos", value: `${rows.length}`, sub: "Ítems analizados" },
                 { label: "Utilidad Bruta Total", value: `$${grandProfit.toFixed(2)} USD`, highlight: 'text-primary', sub: `Margen global ${grandMarginPct}` },
@@ -2928,8 +3096,8 @@ const NovaReports = (function () {
     // 18. Estados Financieros Básicos (Balance General y Estado de Resultados P&G)
     function generateEstadosFinancierosReport(rangeKey) {
         const inv = (typeof NovaDB !== 'undefined' && NovaDB.getInventory) ? NovaDB.getInventory() : {};
-        const settings = (typeof NovaDB !== 'undefined' && NovaDB.getSettings) ? NovaDB.getSettings() : { tasaBCV: 917.78 };
-        const tasa = parseFloat(settings.tasaBCV) || 917.78;
+        const histRates = _resolveHistoricalRatesForRange(rangeKey);
+        const tasa = parseFloat(histRates.tasaBCV) || 917.78;
 
         // 1. Inventario valorado
         let totalInvUSD = 0;
@@ -2999,14 +3167,16 @@ const NovaReports = (function () {
         const totalCajaUSD = cashUSD + (cashBs / tasa);
 
         // 3. Egresos y gastos operativos
-        const expenses = (typeof NovaDB !== 'undefined' && NovaDB.getExpenses) ? NovaDB.getExpenses() : [];
+        const rawExpenses = (typeof NovaDB !== 'undefined' && NovaDB.getExpenses) ? NovaDB.getExpenses() : [];
+        const expenses = rawExpenses.filter(e => _isRecordInDateRange(e, rangeKey));
         let totalGastosUSD = 0;
         expenses.forEach(e => {
             totalGastosUSD += (parseFloat(e.montoUSD || e.monto) || 0);
         });
 
         // 4. Pasivos reales: Compras a crédito pendientes de pago a proveedores
-        const purchases = (typeof NovaDB !== 'undefined' && NovaDB.getPurchases) ? NovaDB.getPurchases() : [];
+        const rawPurchases = (typeof NovaDB !== 'undefined' && NovaDB.getPurchases) ? NovaDB.getPurchases() : [];
+        const purchases = rawPurchases.filter(p => _isRecordInDateRange(p, rangeKey));
         let totalPasivosComprasUSD = 0;
         purchases.forEach(p => {
             if (p && p.esCredito && !p.pagadoCredito) {
@@ -3048,7 +3218,7 @@ const NovaReports = (function () {
 
         return {
             title: "ESTADOS FINANCIEROS BÁSICOS: BALANCE GENERAL Y GANANCIAS Y PÉRDIDAS",
-            periodStr: "Ejercicio Económico 2026",
+            periodStr: _formatPeriodLabel(rangeKey),
             kpis: [
                 { label: "Activos Totales", value: `$${activosTotalesUSD.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USD`, highlight: 'text-primary' },
                 { label: "Pasivos Totales", value: `$${pasivosTotalesUSD.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USD`, sub: pasivosTotalesUSD > 0 ? "Obligaciones comerciales" : "Sin deudas" },
@@ -3389,7 +3559,7 @@ const NovaReports = (function () {
 
         return {
             title: "CONCILIACIÓN BANCARIA Y CRUCE DE EXTRACTOS CON ERP",
-            periodStr: rangeKey === 'mes' ? 'Mes en Curso' : 'Período Activo',
+            periodStr: _formatPeriodLabel(rangeKey),
             kpis: [
                 { label: "Saldo en Libros ERP", value: `Bs. ${totalBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, sub: `${rows.filter(r => r.length > 1).length} Movimientos registrados` },
                 { label: "Saldo en Banco Oficial", value: `Bs. ${totalBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, sub: "Conciliado" },
@@ -3409,14 +3579,13 @@ const NovaReports = (function () {
 
     // 24. Bitácora de Auditoría
     function generateBitacoraAuditoria(rangeKey) {
-        const { startTimestamp } = _getDateRangeLimit(rangeKey);
         const events = [];
 
         // 1. Anulaciones de documentos
         const voidLogs = (typeof NovaDB !== 'undefined' && NovaDB.getVoidSales) ? NovaDB.getVoidSales() : [];
         voidLogs.forEach(v => {
             const ts = v.timestamp || _safeParseDateTs(v.fechaStr);
-            if (!startTimestamp || ts >= startTimestamp || !v.timestamp) {
+            if (_isRecordInDateRange({ timestamp: ts, fechaStr: v.fechaStr }, rangeKey)) {
                 events.push({
                     timestamp: ts,
                     fechaHora: `${v.fechaStr || ''} ${v.horaStr || ''}`.trim() || 'Reciente',
@@ -3434,7 +3603,7 @@ const NovaReports = (function () {
         const exchanges = (typeof NovaDB !== 'undefined' && NovaDB.getProductExchanges) ? NovaDB.getProductExchanges() : [];
         exchanges.forEach(ex => {
             const ts = ex.timestamp || _safeParseDateTs(ex.fechaStr);
-            if (!startTimestamp || ts >= startTimestamp || !ex.timestamp) {
+            if (_isRecordInDateRange({ timestamp: ts, fechaStr: ex.fechaStr }, rangeKey)) {
                 const retName = (ex.returnedItem && ex.returnedItem.name) ? ex.returnedItem.name : 'Repuesto devuelto';
                 const newName = (ex.newItem && ex.newItem.name) ? ex.newItem.name : 'Repuesto entregado';
                 events.push({
@@ -3454,7 +3623,7 @@ const NovaReports = (function () {
         const priceLogs = (typeof NovaDB !== 'undefined' && NovaDB.getPriceChangeLogs) ? NovaDB.getPriceChangeLogs() : [];
         priceLogs.forEach(pr => {
             const ts = pr.timestamp || _safeParseDateTs(pr.fechaStr);
-            if (!startTimestamp || ts >= startTimestamp || !pr.timestamp) {
+            if (_isRecordInDateRange({ timestamp: ts, fechaStr: pr.fechaStr }, rangeKey)) {
                 events.push({
                     timestamp: ts,
                     fechaHora: `${pr.fechaStr || ''} ${pr.horaStr || ''}`.trim() || 'Reciente',
@@ -3472,7 +3641,7 @@ const NovaReports = (function () {
         const shifts = (typeof NovaDB !== 'undefined' && NovaDB.getCashShifts) ? NovaDB.getCashShifts() : [];
         shifts.forEach(sh => {
             const ts = sh.fechaCierre ? new Date(sh.fechaCierre).getTime() : (sh.timestampCierre || sh.timestampApertura || _safeParseDateTs(sh.fecha || sh.fechaApertura));
-            if (!startTimestamp || ts >= startTimestamp || !ts) {
+            if (_isRecordInDateRange({ timestamp: ts, fechaStr: sh.fecha || sh.fechaApertura }, rangeKey)) {
                 const isClosed = (sh.estado === 'cerrada' || sh.estado === 'cerrado' || sh.cerrado);
                 if (isClosed) {
                     const totShiftUSD = sh.totalVentasUSD || (sh.totalesPorMetodo ? Object.values(sh.totalesPorMetodo).reduce((a, b) => a + _extractMethodAmount(b, 'totalUSD'), 0) : 0);
@@ -3516,7 +3685,7 @@ const NovaReports = (function () {
 
         return {
             title: "BITÁCORA DE AUDITORÍA Y TRAZABILIDAD DE ACCIONES DE USUARIO",
-            periodStr: "Registro Inmutable de Seguridad Operativa",
+            periodStr: _formatPeriodLabel(rangeKey),
             kpis: [
                 { label: "Operaciones Auditadas", value: `${events.length} Acciones`, sub: "Operaciones registradas" },
                 { label: "Personas Responsables", value: `${Math.max(1, activeUsers.size)} Personas`, sub: Array.from(activeUsers).slice(0, 4).join(', ') || 'Responsables' },
@@ -3532,13 +3701,9 @@ const NovaReports = (function () {
 
     // 25. Historial de Cambios de Precios
     function generateLogPreciosReport(rangeKey) {
-        const { startTimestamp } = _getDateRangeLimit(rangeKey);
         const priceLogs = (typeof NovaDB !== 'undefined' && NovaDB.getPriceChangeLogs) ? NovaDB.getPriceChangeLogs() : [];
 
-        const filtered = priceLogs.filter(pr => {
-            const ts = pr.timestamp || (pr.fechaStr ? new Date(pr.fechaStr).getTime() : 0);
-            return !startTimestamp || ts >= startTimestamp || !pr.timestamp;
-        });
+        const filtered = priceLogs.filter(pr => _isRecordInDateRange(pr, rangeKey));
 
         filtered.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
 
@@ -3567,7 +3732,7 @@ const NovaReports = (function () {
 
         return {
             title: "HISTORIAL DE MODIFICACIONES DE PRECIOS DE VENTA Y COSTOS DE COMPRA",
-            periodStr: "Auditoría de Tarifas y Márgenes",
+            periodStr: _formatPeriodLabel(rangeKey),
             kpis: [
                 { label: "Precios Modificados", value: `${filtered.length} Ajustes`, sub: filtered.length > 0 ? "Registro inmutable" : "Catálogo sin alteraciones" },
                 { label: "Personas que Autorizaron", value: `${Math.max(1, uniqueUsers.size)} Personas`, sub: Array.from(uniqueUsers).slice(0, 3).join(', ') || 'Responsables' },
@@ -3679,6 +3844,7 @@ const NovaReports = (function () {
         clearSearch,
         openReportModal,
         setDateRangeInModal,
+        setSpecificDateInModal,
         setTopProductsPeriod,
         setTopProductsSort,
         filterTopProducts,

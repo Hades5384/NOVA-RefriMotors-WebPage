@@ -13,13 +13,27 @@
 const NovaUsers = (function () {
     const STORAGE_KEY_USER = 'nova_active_station';
     const STORAGE_KEY_AUTH = 'nova_auth_session';
+    const STORAGE_KEY_EMAILS = 'nova_station_emails';
 
-    const STATION_DEFAULT_EMAILS = {
-        'MASTER': 'master@novarefrimotors.com',
-        'VENTAS01': 'ventas01@novarefrimotors.com',
-        'VENTAS02': 'ventas02@novarefrimotors.com',
-        'VENTAS03': 'ventas03@novarefrimotors.com'
-    };
+    function getStationEmail(stationId) {
+        try {
+            const raw = localStorage.getItem(STORAGE_KEY_EMAILS);
+            const map = raw ? JSON.parse(raw) : {};
+            return (map && typeof map[stationId] === 'string') ? map[stationId] : '';
+        } catch (e) {
+            return '';
+        }
+    }
+
+    function _saveStationEmail(stationId, email) {
+        if (!stationId || !email) return;
+        try {
+            const raw = localStorage.getItem(STORAGE_KEY_EMAILS);
+            const map = raw ? JSON.parse(raw) : {};
+            map[stationId] = String(email).trim().toLowerCase();
+            localStorage.setItem(STORAGE_KEY_EMAILS, JSON.stringify(map));
+        } catch (e) { }
+    }
 
     const SELLER_PERMISSIONS = {
         canFinalizeSale: false,      // NO recibe dinero ni emite facturas finales
@@ -134,7 +148,7 @@ const NovaUsers = (function () {
         }
 
         const hasExplicitEmail = (typeof maybePassword === 'string');
-        const email = (hasExplicitEmail ? emailOrPassword : (STATION_DEFAULT_EMAILS[stationId] || '')).trim().toLowerCase();
+        const email = (hasExplicitEmail ? emailOrPassword : getStationEmail(stationId)).trim().toLowerCase();
         const password = (hasExplicitEmail ? maybePassword : emailOrPassword) || '';
 
         if (!email || !password) {
@@ -176,6 +190,7 @@ const NovaUsers = (function () {
             }
 
             const resolvedStation = (appMeta.station && USERS[appMeta.station]) ? appMeta.station : stationId;
+            _saveStationEmail(resolvedStation, data.user.email || email);
             sessionStorage.setItem(STORAGE_KEY_AUTH, JSON.stringify({
                 stationId: resolvedStation,
                 userName: USERS[resolvedStation].name,
@@ -409,7 +424,7 @@ const NovaUsers = (function () {
 
     return {
         USERS,
-        STATION_DEFAULT_EMAILS,
+        getStationEmail,
         init,
         isAuthenticated,
         login,
@@ -441,8 +456,10 @@ window.selectLoginStation = function(stationId) {
     });
 
     const emailInp = document.getElementById('loginEmailInput');
-    if (emailInp && NovaUsers.STATION_DEFAULT_EMAILS[stationId]) {
-        emailInp.value = NovaUsers.STATION_DEFAULT_EMAILS[stationId];
+    if (emailInp) {
+        const savedEmail = NovaUsers.getStationEmail(stationId);
+        emailInp.value = savedEmail;
+        emailInp.type = savedEmail ? 'hidden' : 'email';
     }
 
     const label = document.getElementById('loginSelectedStationLabel');
@@ -474,7 +491,7 @@ window.handleLoginGateSubmit = async function(event) {
     const stationId = document.getElementById('loginSelectedStation') ? document.getElementById('loginSelectedStation').value : 'MASTER';
     const emailInp = document.getElementById('loginEmailInput');
     const passInp = document.getElementById('loginPasswordInput');
-    const email = emailInp ? emailInp.value.trim() : (NovaUsers.STATION_DEFAULT_EMAILS[stationId] || '');
+    const email = emailInp ? emailInp.value.trim() : NovaUsers.getStationEmail(stationId);
     const entered = passInp ? passInp.value.trim() : '';
 
     const res = await NovaUsers.login(stationId, email, entered);
