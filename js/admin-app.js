@@ -54,7 +54,48 @@ document.addEventListener('DOMContentLoaded', () => {
         renderDashboardView();
     }
     initSidebarPinState();
+    initFiscalPrinterStatus();
 });
+
+async function refreshFiscalPrinterStatus(showFeedback = false) {
+    const pill = document.getElementById('fiscalPrinterPill');
+    const dot = document.getElementById('fiscalPrinterDot');
+    const label = document.getElementById('fiscalPrinterLabel');
+    if (typeof impresoraFiscalService === 'undefined') return null;
+
+    const status = await impresoraFiscalService.consultarEstado();
+    if (pill && dot && label) {
+        if (status.connected) {
+            dot.classList.remove('offline', 'syncing');
+            dot.classList.add('online');
+            label.textContent = status.lastInvoiceNumber ? `Fiscal #${status.lastInvoiceNumber}` : 'Fiscal Conectada';
+            pill.classList.remove('is-offline');
+            pill.classList.add('is-online');
+            pill.title = `Impresora Fiscal HKA80 Conectada (localhost:8085)${status.lastInvoiceNumber ? ` — Última factura: ${status.lastInvoiceNumber}` : ''}. Clic para verificar.`;
+        } else {
+            dot.classList.remove('online', 'syncing');
+            dot.classList.add('offline');
+            label.textContent = 'Fiscal Desconectada';
+            pill.classList.remove('is-online');
+            pill.classList.add('is-offline');
+            pill.title = `${status.error || 'Impresora Fiscal HKA80 Desconectada'}. Clic para reintentar conexión.`;
+        }
+    }
+    if (showFeedback && typeof showNovaAlert === 'function') {
+        showNovaAlert({
+            title: status.connected ? 'Impresora Fiscal Conectada' : 'Impresora Fiscal Desconectada',
+            message: status.connected
+                ? `Puente local HKA80 operativo en <b>http://localhost:8085</b>.${status.lastInvoiceNumber ? `<br>Última factura fiscal registrada: <b>${status.lastInvoiceNumber}</b>.` : ''}`
+                : (status.error || 'No se detectó respuesta del servicio puente local en http://localhost:8085.'),
+            type: status.connected ? 'success' : 'warning'
+        });
+    }
+    return status;
+}
+
+function initFiscalPrinterStatus() {
+    refreshFiscalPrinterStatus(false);
+}
 
 function setupBroadcastSync() {
     try {
@@ -136,6 +177,9 @@ function navigateTo(viewName) {
     else if (viewName === 'cash') renderCashView();
     else if (viewName === 'customers') renderCustomersView();
     else if (viewName === 'marketing') renderMarketingView();
+    else if (viewName === 'fiscal') {
+        if (typeof NovaFiscalUI !== 'undefined') NovaFiscalUI.onEnterView();
+    }
     else if (viewName === 'reports') {
         if (typeof NovaReports !== 'undefined') NovaReports.renderReportsView();
     }
@@ -163,7 +207,8 @@ function updateHeaderTitles(viewName) {
         cash: { title: "Caja y Arqueo de Operaciones", subtitle: "Control de ventas en bolívares y divisas, utilidad de repuestos y auditoría" },
         customers: { title: "Directorio de Clientes (CRM)", subtitle: "Fichas de técnicos, talleres e historial de compras" },
         marketing: { title: "Marketing y Promociones", subtitle: "Campañas WhatsApp, combos y difusión comercial" },
-        reports: { title: "Centro de Reportes y Auditoría Fiscal", subtitle: "Libros legales de IVA, control de caja, kardex de inventario, finanzas y auditoría interna" },
+        fiscal: { title: "Facturación Fiscal (HKA80)", subtitle: "Emisión directa en impresora fiscal HKA80: Facturas, Notas de Crédito, Preliminares y Corte X" },
+        reports: { title: "Centro de Reportes", subtitle: "Libros de ventas y compras, control de caja, kardex de inventario, finanzas y auditoría interna" },
         settings: { title: "Configuración y Respaldos", subtitle: "Tasa BCV, datos fiscales de la empresa y copias de seguridad" }
     };
 
@@ -2109,6 +2154,19 @@ async function finalizeSale() {
     const custRif = cust.rif || 'V-00000000';
     const custPhone = cust.telefono || '';
     const docType = document.getElementById('coDocType').value;
+    if (docType === 'factura') {
+        closeModal('checkoutModal');
+        if (typeof NovaFiscalUI !== 'undefined' && typeof NovaFiscalUI.importFromPOSCart === 'function') {
+            NovaFiscalUI.importFromPOSCart(posCart, posSelectedCustomer);
+        }
+        navigateTo('fiscal');
+        showNovaAlert({
+            title: "Módulo de Facturación Fiscal",
+            message: "Las facturas fiscales se emiten exclusivamente en el apartado <b>Facturación Fiscal</b> (la impresora Jaltech 58mm solo emite Notas de Entrega y Presupuestos). Se transfirió tu pedido al módulo fiscal.",
+            type: "info"
+        });
+        return;
+    }
     const isQuote = (docType === 'presupuesto');
     const payMethod = document.getElementById('coPaymentMethod').value;
     const payBank = document.getElementById('coPaymentBank') ? document.getElementById('coPaymentBank').value : 'Caja Efectivo';

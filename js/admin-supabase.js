@@ -373,6 +373,35 @@ const NovaSupabase = (function () {
             };
         }
 
+        // Hook de Datos Fiscales HKA80 (Número Fiscal y Nota de Crédito)
+        const origUpdateSaleFiscalData = window.NovaDB.updateSaleFiscalData;
+        if (origUpdateSaleFiscalData) {
+            window.NovaDB.updateSaleFiscalData = function (saleId, fiscalData) {
+                const updated = origUpdateSaleFiscalData.apply(this, arguments);
+                if (updated) {
+                    const mp = Array.isArray(updated.metodosPago) ? JSON.parse(JSON.stringify(updated.metodosPago)) : [];
+                    if (mp.length === 0) {
+                        mp.push({
+                            metodo: updated.tipoDocumento === 'presupuesto' ? 'Presupuesto' : 'Contado',
+                            montoUSD: updated.totalUSD || 0,
+                            montoBs: updated.totalBs || 0
+                        });
+                    }
+                    if (updated.numeroFiscal) mp[0].numeroFiscal = updated.numeroFiscal;
+                    if (updated.serialFiscal) mp[0].serialFiscal = updated.serialFiscal;
+                    if (updated.fechaFiscalStr) mp[0].fechaFiscalStr = updated.fechaFiscalStr;
+                    if (updated.horaFiscal) mp[0].horaFiscal = updated.horaFiscal;
+                    if (updated.fiscalDetalle) mp[0].fiscalDetalle = updated.fiscalDetalle;
+                    if (updated.fiscalImpresaAt) mp[0].fiscalImpresaAt = updated.fiscalImpresaAt;
+                    if (updated.notaCreditoFiscal) mp[0].notaCreditoFiscal = updated.notaCreditoFiscal;
+                    if (updated.notaCreditoDetalle) mp[0].notaCreditoDetalle = updated.notaCreditoDetalle;
+                    if (updated.facturaAfectada) mp[0].facturaAfectada = updated.facturaAfectada;
+                    _enqueue('update', 'ventas', { id: updated.id, metodos_pago: mp });
+                }
+                return updated;
+            };
+        }
+
         // Hook de Cambio de Mercancía
         const origRegisterExchange = window.NovaDB.registerProductExchange;
         if (origRegisterExchange) {
@@ -1894,6 +1923,7 @@ const NovaSupabase = (function () {
                     const isCredit = mp.some(m => m && /cr[eé]dito/i.test(String(m.metodo || '')));
                     const isPaidCredit = mp.some(m => m && m.pagadoCredito === true);
                     const voidMeta = mp.find(m => m && m.anulada === true) || null;
+                    const fiscalMeta = mp.find(m => m && (m.numeroFiscal || m.notaCreditoFiscal)) || {};
                     const isWholesale = mp.some(m => m && m.modoMayor === true);
                     return {
                         id: s.id,
@@ -1905,6 +1935,15 @@ const NovaSupabase = (function () {
                         tipoPrecio: s.tipo_precio || 'publico',
                         modoMayor: isWholesale,
                         tipoDocumento: s.tipo_documento || 'factura',
+                        numeroFiscal: s.numero_fiscal || fiscalMeta.numeroFiscal || '',
+                        serialFiscal: fiscalMeta.serialFiscal || '',
+                        fechaFiscalStr: fiscalMeta.fechaFiscalStr || '',
+                        horaFiscal: fiscalMeta.horaFiscal || '',
+                        fiscalDetalle: fiscalMeta.fiscalDetalle || '',
+                        fiscalImpresaAt: fiscalMeta.fiscalImpresaAt || '',
+                        notaCreditoFiscal: fiscalMeta.notaCreditoFiscal || '',
+                        notaCreditoDetalle: fiscalMeta.notaCreditoDetalle || '',
+                        facturaAfectada: fiscalMeta.facturaAfectada || '',
                         tasaBCV: parseFloat(s.tasa_bcv) || 0,
                         totalUSD: parseFloat(s.total_usd) || 0,
                         totalBs: parseFloat(s.total_bs) || 0,

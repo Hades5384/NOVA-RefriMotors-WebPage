@@ -874,6 +874,24 @@ const NovaDB = (function () {
         return record;
     }
 
+    function updateSaleFiscalData(saleId, fiscalData = {}) {
+        if (!saleId) return null;
+        const sales = getSales();
+        const sale = sales.find(s => s && s.id === saleId);
+        if (!sale) return null;
+        if (fiscalData.numeroFiscal) sale.numeroFiscal = String(fiscalData.numeroFiscal);
+        if (fiscalData.serialFiscal) sale.serialFiscal = String(fiscalData.serialFiscal);
+        if (fiscalData.fechaFiscalStr) sale.fechaFiscalStr = String(fiscalData.fechaFiscalStr);
+        if (fiscalData.horaFiscal) sale.horaFiscal = String(fiscalData.horaFiscal);
+        if (fiscalData.fiscalDetalle) sale.fiscalDetalle = String(fiscalData.fiscalDetalle);
+        if (fiscalData.fiscalImpresaAt) sale.fiscalImpresaAt = fiscalData.fiscalImpresaAt;
+        if (fiscalData.notaCreditoFiscal) sale.notaCreditoFiscal = String(fiscalData.notaCreditoFiscal);
+        if (fiscalData.notaCreditoDetalle) sale.notaCreditoDetalle = String(fiscalData.notaCreditoDetalle);
+        if (fiscalData.facturaAfectada) sale.facturaAfectada = String(fiscalData.facturaAfectada);
+        _write('sales', sales);
+        return sale;
+    }
+
     function voidSale(saleId, motivo = "Anulación solicitada en mostrador", responsable = "Responsable") {
         if (!saleId) return { success: false, message: "ID de comprobante no especificado." };
         const sales = getSales();
@@ -1728,6 +1746,7 @@ const NovaDB = (function () {
         getStockLogs,
         getSales,
         registerSale,
+        updateSaleFiscalData,
         voidSale,
         markSaleCreditPaid,
         isSalePendingCredit,

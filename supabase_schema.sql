@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS ventas (
     items JSONB,
     tipo_precio TEXT,
     tipo_documento TEXT,         -- 'factura' | 'nota_entrega' | 'presupuesto'
+    numero_fiscal TEXT,
     tasa_bcv NUMERIC(12,2),
     total_usd NUMERIC(12,2),
     total_bs NUMERIC(12,2),
