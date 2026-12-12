@@ -128,6 +128,41 @@ const NovaFiscalUI = (() => {
                             <label style="display:block; font-size:12px; font-weight:700; margin-bottom:6px;">Referencia / Nota (opcional)</label>
                             <input type="text" id="fiscalPayRefInput" class="fiscal-client-input" style="width:100%;" placeholder="N° de referencia o lote...">
                         </div>
+                        <div style="border-top:1px dashed #cbd5e1; padding-top:10px;">
+                            <label style="display:inline-flex; align-items:center; gap:8px; font-size:12.5px; font-weight:700; cursor:pointer; color:#0f172a;">
+                                <input type="checkbox" id="fiscalMixedPayCheck" onchange="NovaFiscalUI.toggleMixedPayUI()">
+                                Pago Mixto (dividir en 2 métodos de pago)
+                            </label>
+                            <div id="fiscalMixedPayBox" style="display:none; margin-top:10px; padding:10px 12px; background:#f8fafc; border:1px solid #cbd5e1; border-radius:9px; flex-direction:column; gap:10px;">
+                                <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
+                                    <div>
+                                        <label style="display:block; font-size:11.5px; font-weight:700; margin-bottom:4px;">Monto 1er Método (Bs.)</label>
+                                        <input type="number" step="0.01" min="0.01" id="fiscalPayAmount1Bs" class="fiscal-client-input" style="width:100%;" oninput="NovaFiscalUI.recalcMixedPay()">
+                                    </div>
+                                    <div>
+                                        <label style="display:block; font-size:11.5px; font-weight:700; margin-bottom:4px;">Restante 2do Método</label>
+                                        <div id="fiscalPayAmount2Readout" style="padding:7px 10px; background:#e2e8f0; border-radius:8px; font-size:12.5px; font-weight:800; color:#0f172a;">Bs. 0,00</div>
+                                    </div>
+                                </div>
+                                <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
+                                    <div>
+                                        <label style="display:block; font-size:11.5px; font-weight:700; margin-bottom:4px;">2do Método</label>
+                                        <select id="fiscalPayMethod2Select" class="fiscal-client-input" style="width:100%;">
+                                            <option value="Pago Móvil">Pago Móvil</option>
+                                            <option value="Punto de Venta">Punto de Venta</option>
+                                            <option value="Efectivo Bs">Efectivo Bs.</option>
+                                            <option value="Biopago">Biopago BDV</option>
+                                            <option value="Efectivo USD">Efectivo Divisas ($)</option>
+                                            <option value="Zelle">Zelle ($)</option>
+                                        </select>
+                                    </div>
+                                    <div>
+                                        <label style="display:block; font-size:11.5px; font-weight:700; margin-bottom:4px;">Ref. 2do Método</label>
+                                        <input type="text" id="fiscalPayRef2Input" class="fiscal-client-input" style="width:100%;" placeholder="Opcional">
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
                     </div>
                     <div class="erp-modal-footer" style="display:flex; gap:10px; justify-content:flex-end; padding:14px 20px; border-top:1px solid #e2e8f0;">
                         <button type="button" class="header-action-btn btn-secondary-action" onclick="closeModal('fiscalPayModal')">Cancelar</button>
@@ -190,6 +225,37 @@ const NovaFiscalUI = (() => {
                     </div>
                 </div>
             </div>
+
+            <!-- Modal Confirmación Reporte Z (Cierre Fiscal Diario) -->
+            <div class="erp-modal-overlay" id="fiscalReporteZModal">
+                <div class="erp-modal-card" style="max-width: 440px; width: 94%;">
+                    <div class="erp-modal-header">
+                        <span class="erp-modal-title">Emitir Reporte Z — Cierre Fiscal</span>
+                        <button class="erp-modal-close" onclick="closeModal('fiscalReporteZModal')">✕</button>
+                    </div>
+                    <div class="erp-modal-body" style="font-size:13px; color:#334155; line-height:1.5;">
+                        <p style="margin:0 0 10px;">El <b>Reporte Z</b> cierra la jornada fiscal del día en la memoria de la impresora <b>HKA80</b> y reinicia los acumuladores diarios ante el SENIAT.</p>
+                        <p style="margin:0; color:#b45309; font-weight:700;">¿Deseas emitir el Reporte Z ahora?</p>
+                    </div>
+                    <div class="erp-modal-footer" style="display:flex; gap:10px; justify-content:flex-end; padding:14px 20px; border-top:1px solid #e2e8f0;">
+                        <button type="button" class="header-action-btn btn-secondary-action" onclick="closeModal('fiscalReporteZModal')">Cancelar</button>
+                        <button type="button" id="fiscalConfirmZBtn" class="header-action-btn btn-primary-action" style="background:#b91c1c; border-color:#b91c1c;" onclick="NovaFiscalUI.confirmReporteZ()">Sí, Emitir Reporte Z</button>
+                    </div>
+                </div>
+            </div>
+            <!-- Modal Historial Digital de Cortes X y Reportes Z -->
+            <div class="erp-modal-overlay" id="fiscalXZHistoryModal">
+                <div class="erp-modal-card" style="max-width: 680px; width: 95%;">
+                    <div class="erp-modal-header">
+                        <span class="erp-modal-title">Historial Digital de Cortes X y Reportes Z (HKA80)</span>
+                        <button class="erp-modal-close" onclick="closeModal('fiscalXZHistoryModal')">✕</button>
+                    </div>
+                    <div class="erp-modal-body" id="fiscalXZHistoryBody" style="max-height:60vh; overflow-y:auto;"></div>
+                    <div class="erp-modal-footer" style="display:flex; justify-content:flex-end; padding:12px 20px; border-top:1px solid #e2e8f0;">
+                        <button type="button" class="header-action-btn btn-secondary-action" onclick="closeModal('fiscalXZHistoryModal')">Cerrar</button>
+                    </div>
+                </div>
+            </div>
         `;
         document.body.insertAdjacentHTML('beforeend', modalsHtml);
     }
@@ -223,6 +289,10 @@ const NovaFiscalUI = (() => {
                         <button type="button" class="fiscal-util-btn" onclick="NovaFiscalUI.emitCorteX()" title="Emitir Corte X en impresora fiscal [Ctrl+F6]">
                             <span class="fiscal-util-key">Ctrl+F6</span>
                             <span>Corte-X</span>
+                        </button>
+                        <button type="button" class="fiscal-util-btn" onclick="NovaFiscalUI.openReporteZModal()" title="Emitir Reporte Z (cierre fiscal diario) [Ctrl+F7]">
+                            <span class="fiscal-util-key">Ctrl+F7</span>
+                            <span>Reporte-Z</span>
                         </button>
                         <button type="button" class="fiscal-util-btn" onclick="navigateTo('dashboard')" title="Salir del módulo fiscal [Ctrl+F10]">
                             <span class="fiscal-util-key">Ctrl+F10</span>
@@ -338,8 +408,26 @@ const NovaFiscalUI = (() => {
                     <span>Total Ítems: <strong id="fiscalUnitsCount">${totals.totalUnits.toFixed(2)}</strong></span>
                     <span id="fiscalStatusBanner" style="font-weight:600; color:#64748b;">HKA80 lista</span>
                 </div>
-                <div class="fiscal-correlative-badge" id="fiscalCorrelativeReadout" title="Último número real reportado por la impresora fiscal HKA80">
-                    FAC No. ${_esc(_lastFiscalNumber)}
+                <div style="display:flex; align-items:center; gap:10px;">
+                    <button type="button" class="header-action-btn btn-secondary-action" onclick="NovaFiscalUI.openXZHistoryModal()" style="padding:5px 10px; font-size:11.5px;">
+                        Bitácora X/Z
+                    </button>
+                    <div class="fiscal-correlative-badge" id="fiscalCorrelativeReadout" title="Último número real reportado por la impresora fiscal HKA80">
+                        FAC No. ${_esc(_lastFiscalNumber)}
+                    </div>
+                </div>
+            </div>
+            <!-- Modal Historial Digital de Cortes X y Reportes Z -->
+            <div class="erp-modal-overlay" id="fiscalXZHistoryModal">
+                <div class="erp-modal-card" style="max-width: 680px; width: 95%;">
+                    <div class="erp-modal-header">
+                        <span class="erp-modal-title">Historial Digital de Cortes X y Reportes Z (HKA80)</span>
+                        <button class="erp-modal-close" onclick="closeModal('fiscalXZHistoryModal')">✕</button>
+                    </div>
+                    <div class="erp-modal-body" id="fiscalXZHistoryBody" style="max-height:60vh; overflow-y:auto;"></div>
+                    <div class="erp-modal-footer" style="display:flex; justify-content:flex-end; padding:12px 20px; border-top:1px solid #e2e8f0;">
+                        <button type="button" class="header-action-btn btn-secondary-action" onclick="closeModal('fiscalXZHistoryModal')">Cerrar</button>
+                    </div>
                 </div>
             </div>
         `;
@@ -357,7 +445,20 @@ const NovaFiscalUI = (() => {
                             Factura fiscal vacía. Usa el buscador superior para agregar repuestos.
                         </td>
                     </tr>
-                `;
+                    <!-- Modal Historial Digital de Cortes X y Reportes Z -->
+            <div class="erp-modal-overlay" id="fiscalXZHistoryModal">
+                <div class="erp-modal-card" style="max-width: 680px; width: 95%;">
+                    <div class="erp-modal-header">
+                        <span class="erp-modal-title">Historial Digital de Cortes X y Reportes Z (HKA80)</span>
+                        <button class="erp-modal-close" onclick="closeModal('fiscalXZHistoryModal')">✕</button>
+                    </div>
+                    <div class="erp-modal-body" id="fiscalXZHistoryBody" style="max-height:60vh; overflow-y:auto;"></div>
+                    <div class="erp-modal-footer" style="display:flex; justify-content:flex-end; padding:12px 20px; border-top:1px solid #e2e8f0;">
+                        <button type="button" class="header-action-btn btn-secondary-action" onclick="closeModal('fiscalXZHistoryModal')">Cerrar</button>
+                    </div>
+                </div>
+            </div>
+        `;
             } else {
                 tbody.innerHTML = _items.map((it, idx) => {
                     const qty = Math.max(1, parseInt(it.quantity, 10) || 1);
@@ -375,7 +476,20 @@ const NovaFiscalUI = (() => {
                             <td style="text-align:right; font-weight:800;">${_fmtBs(lineBs)}</td>
                             <td style="text-align:right; font-weight:700; color:#0369a1;">${_fmtUSD(lineUSD)}</td>
                         </tr>
-                    `;
+                        <!-- Modal Historial Digital de Cortes X y Reportes Z -->
+            <div class="erp-modal-overlay" id="fiscalXZHistoryModal">
+                <div class="erp-modal-card" style="max-width: 680px; width: 95%;">
+                    <div class="erp-modal-header">
+                        <span class="erp-modal-title">Historial Digital de Cortes X y Reportes Z (HKA80)</span>
+                        <button class="erp-modal-close" onclick="closeModal('fiscalXZHistoryModal')">✕</button>
+                    </div>
+                    <div class="erp-modal-body" id="fiscalXZHistoryBody" style="max-height:60vh; overflow-y:auto;"></div>
+                    <div class="erp-modal-footer" style="display:flex; justify-content:flex-end; padding:12px 20px; border-top:1px solid #e2e8f0;">
+                        <button type="button" class="header-action-btn btn-secondary-action" onclick="closeModal('fiscalXZHistoryModal')">Cerrar</button>
+                    </div>
+                </div>
+            </div>
+        `;
                 }).join('');
             }
         }
@@ -477,7 +591,20 @@ const NovaFiscalUI = (() => {
                         ${_fmtBs(c.publicoBs)}<div style="font-size:11px; color:#64748b;">${_fmtUSD(c.publicoUSD)}</div>
                     </div>
                 </div>
-            `;
+                <!-- Modal Historial Digital de Cortes X y Reportes Z -->
+            <div class="erp-modal-overlay" id="fiscalXZHistoryModal">
+                <div class="erp-modal-card" style="max-width: 680px; width: 95%;">
+                    <div class="erp-modal-header">
+                        <span class="erp-modal-title">Historial Digital de Cortes X y Reportes Z (HKA80)</span>
+                        <button class="erp-modal-close" onclick="closeModal('fiscalXZHistoryModal')">✕</button>
+                    </div>
+                    <div class="erp-modal-body" id="fiscalXZHistoryBody" style="max-height:60vh; overflow-y:auto;"></div>
+                    <div class="erp-modal-footer" style="display:flex; justify-content:flex-end; padding:12px 20px; border-top:1px solid #e2e8f0;">
+                        <button type="button" class="header-action-btn btn-secondary-action" onclick="closeModal('fiscalXZHistoryModal')">Cerrar</button>
+                    </div>
+                </div>
+            </div>
+        `;
         }).join('');
         results.style.display = 'block';
     }
@@ -551,6 +678,16 @@ const NovaFiscalUI = (() => {
         const banner = document.getElementById('fiscalStatusBanner');
         if (banner) banner.textContent = 'Emitiendo Corte X en HKA80...';
         const res = await impresoraFiscalService.emitirReporteX();
+        if (res && res.ok && typeof NovaDB !== 'undefined' && NovaDB.logFiscalReport) {
+            const st = impresoraFiscalService.getLastStatus();
+            const user = (typeof NovaUsers !== 'undefined') ? NovaUsers.getCurrentUser() : { name: 'MASTER' };
+            NovaDB.logFiscalReport({
+                tipo: 'X',
+                ultimaFactura: st.lastInvoiceNumber || _lastFiscalNumber,
+                serialFiscal: st.serialFiscal || 'Z7C7001725',
+                usuario: user.name
+            });
+        }
         if (banner) {
             banner.textContent = res.ok ? 'Corte X emitido correctamente' : (res.error || 'Error al emitir Corte X');
             banner.style.color = res.ok ? '#15803d' : '#b91c1c';
@@ -561,6 +698,56 @@ const NovaFiscalUI = (() => {
                 message: res.ok ? 'El Reporte X fue enviado correctamente a la impresora fiscal HKA80.' : (res.error || 'No se pudo comunicar con la impresora fiscal.'),
                 type: res.ok ? 'success' : 'error'
             });
+        }
+    }
+
+    function openReporteZModal() {
+        _ensureModalsExist();
+        if (typeof openModal === 'function') openModal('fiscalReporteZModal');
+    }
+
+    async function confirmReporteZ() {
+        if (typeof impresoraFiscalService === 'undefined') return;
+        const btn = document.getElementById('fiscalConfirmZBtn');
+        const banner = document.getElementById('fiscalStatusBanner');
+        if (btn) { btn.disabled = true; btn.textContent = 'Emitiendo Z...'; }
+        if (banner) { banner.textContent = 'Emitiendo Reporte Z en HKA80...'; banner.style.color = '#0369a1'; }
+
+        try {
+            const res = await impresoraFiscalService.emitirReporteZ();
+            if (typeof closeModal === 'function') closeModal('fiscalReporteZModal');
+            if (res && res.ok) {
+                const st = impresoraFiscalService.getLastStatus();
+                const parsedS1 = (typeof impresoraFiscalService.parseS1Full === 'function')
+                    ? impresoraFiscalService.parseS1Full(res.detalle || '')
+                    : null;
+                if (st && st.lastInvoiceNumber) _lastFiscalNumber = st.lastInvoiceNumber;
+                if (typeof NovaDB !== 'undefined' && NovaDB.logFiscalReport) {
+                    const user = (typeof NovaUsers !== 'undefined') ? NovaUsers.getCurrentUser() : { name: 'MASTER' };
+                    NovaDB.logFiscalReport({
+                        tipo: 'Z',
+                        numeroZ: parsedS1 && parsedS1.lastZNumber ? parsedS1.lastZNumber : '',
+                        ultimaFactura: (parsedS1 && parsedS1.lastInvoiceNumber) || _lastFiscalNumber,
+                        totalDiarioBs: parsedS1 ? parsedS1.dailyTotalBs : 0,
+                        serialFiscal: (parsedS1 && parsedS1.serialFiscal) || st.serialFiscal || 'Z7C7001725',
+                        usuario: user.name
+                    });
+                }
+                _renderRowsAndTotals();
+            }
+            if (banner) {
+                banner.textContent = res.ok ? 'Reporte Z (Cierre Fiscal) emitido' : (res.error || 'Error al emitir Reporte Z');
+                banner.style.color = res.ok ? '#15803d' : '#b91c1c';
+            }
+            if (typeof showNovaAlert === 'function') {
+                showNovaAlert({
+                    title: res.ok ? 'Reporte Z Emitido' : 'Error en Reporte Z',
+                    message: res.ok ? 'El Reporte Z (cierre fiscal diario) fue impreso correctamente en la HKA80.' : (res.error || 'No se pudo comunicar con la impresora fiscal.'),
+                    type: res.ok ? 'success' : 'error'
+                });
+            }
+        } finally {
+            if (btn) { btn.disabled = false; btn.textContent = 'Sí, Emitir Reporte Z'; }
         }
     }
 
@@ -729,7 +916,29 @@ const NovaFiscalUI = (() => {
         document.getElementById('fiscalPayModalTotalUSD').textContent = _fmtUSD(totals.totalUSD);
         document.getElementById('fiscalPayModalClient').textContent = _customer.nombre;
         document.getElementById('fiscalPayModalRif').textContent = _customer.rif;
+        const chk = document.getElementById('fiscalMixedPayCheck');
+        const box = document.getElementById('fiscalMixedPayBox');
+        const amt1 = document.getElementById('fiscalPayAmount1Bs');
+        if (chk) chk.checked = false;
+        if (box) box.style.display = 'none';
+        if (amt1) amt1.value = (totals.totalBs / 2).toFixed(2);
+        recalcMixedPay();
         if (typeof openModal === 'function') openModal('fiscalPayModal');
+    }
+
+    function toggleMixedPayUI() {
+        const chk = document.getElementById('fiscalMixedPayCheck');
+        const box = document.getElementById('fiscalMixedPayBox');
+        if (box) box.style.display = (chk && chk.checked) ? 'flex' : 'none';
+        recalcMixedPay();
+    }
+
+    function recalcMixedPay() {
+        const totals = _computeTotals();
+        const amt1 = parseFloat(document.getElementById('fiscalPayAmount1Bs')?.value) || 0;
+        const rest = Math.max(0, +(totals.totalBs - amt1).toFixed(2));
+        const readout = document.getElementById('fiscalPayAmount2Readout');
+        if (readout) readout.textContent = _fmtBs(rest);
     }
 
     async function confirmTotalizar() {
@@ -743,11 +952,31 @@ const NovaFiscalUI = (() => {
         try {
             const payMethod = document.getElementById('fiscalPayMethodSelect')?.value || 'Efectivo Bs';
             const refNum = document.getElementById('fiscalPayRefInput')?.value.trim() || '';
+            const isMixed = !!document.getElementById('fiscalMixedPayCheck')?.checked;
             const settings = _getSettings();
             const totals = _computeTotals();
+            const tasaBCV = parseFloat(settings.tasaBCV) || 915.75;
             const activeUser = (typeof NovaUsers !== 'undefined') ? NovaUsers.getCurrentUser() : { name: 'MASTER' };
-            const isCredit = payMethod === 'Crédito';
-            const isUSD = payMethod === 'Efectivo USD' || payMethod === 'Zelle';
+            const isCredit = !isMixed && payMethod === 'Crédito';
+            const isUSD = !isMixed && (payMethod === 'Efectivo USD' || payMethod === 'Zelle');
+
+            let metodosPagoArr = [{
+                metodo: payMethod,
+                montoUSD: totals.totalUSD,
+                montoBs: isCredit ? 0 : totals.totalBs,
+                referencia: refNum
+            }];
+            if (isMixed) {
+                const rawM1 = parseFloat(document.getElementById('fiscalPayAmount1Bs')?.value) || 0;
+                const m1Bs = Math.min(Math.max(0.01, +rawM1.toFixed(2)), Math.max(0.01, +(totals.totalBs - 0.01).toFixed(2)));
+                const m2Bs = Math.max(0, +(totals.totalBs - m1Bs).toFixed(2));
+                const m2Method = document.getElementById('fiscalPayMethod2Select')?.value || 'Pago Móvil';
+                const m2Ref = document.getElementById('fiscalPayRef2Input')?.value.trim() || '';
+                metodosPagoArr = [
+                    { metodo: payMethod, montoUSD: +(m1Bs / tasaBCV).toFixed(2), montoBs: m1Bs, referencia: refNum },
+                    { metodo: m2Method, montoUSD: +(m2Bs / tasaBCV).toFixed(2), montoBs: m2Bs, referencia: m2Ref }
+                ];
+            }
 
             const frozenItems = _items.map(it => {
                 const qty = Math.max(1, parseInt(it.quantity, 10) || 1);
@@ -777,12 +1006,7 @@ const NovaFiscalUI = (() => {
                 esCredito: isCredit,
                 pagadoCredito: false,
                 estadoPago: isCredit ? 'pendiente' : 'pagado',
-                metodosPago: [{
-                    metodo: payMethod,
-                    montoUSD: totals.totalUSD,
-                    montoBs: isCredit ? 0 : totals.totalBs,
-                    referencia: refNum
-                }],
+                metodosPago: metodosPagoArr,
                 vendedor: activeUser.name,
                 cajero: activeUser.name
             });
@@ -896,12 +1120,50 @@ const NovaFiscalUI = (() => {
         if (typeof openReprintModal === 'function') openReprintModal();
     }
 
+    function openXZHistoryModal() {
+        _ensureModalsExist();
+        const body = document.getElementById('fiscalXZHistoryBody');
+        const logs = (typeof NovaDB !== 'undefined' && NovaDB.getFiscalReportsLog) ? NovaDB.getFiscalReportsLog() : [];
+        if (body) {
+            if (logs.length === 0) {
+                body.innerHTML = '<p style="text-align:center; color:#94a3b8; padding:24px;">Aún no se han registrado Cortes X ni Reportes Z desde esta terminal.</p>';
+            } else {
+                body.innerHTML = `
+                    <table class="fiscal-items-table">
+                        <thead>
+                            <tr>
+                                <th>Tipo</th>
+                                <th>Fecha / Hora</th>
+                                <th>Últ. Factura</th>
+                                <th>N° Z / Serial</th>
+                                <th>Operador</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${logs.map(l => `
+                                <tr>
+                                    <td><span style="font-weight:800; padding:2px 8px; border-radius:6px; background:${l.tipo === 'Z' ? '#fee2e2; color:#991b1b' : '#dbeafe; color:#1e40af'};">Reporte ${l.tipo}</span></td>
+                                    <td>${_esc(l.fechaStr)} ${_esc(l.horaStr)}</td>
+                                    <td><b>${_esc(l.ultimaFactura || '-')}</b></td>
+                                    <td>${l.numeroZ ? `Z #${_esc(l.numeroZ)} · ` : ''}${_esc(l.serialFiscal || 'Z7C7001725')}</td>
+                                    <td>${_esc(l.usuario || 'MASTER')}</td>
+                                </tr>
+                            `).join('')}
+                        </tbody>
+                    </table>
+                `;
+            }
+        }
+        if (typeof openModal === 'function') openModal('fiscalXZHistoryModal');
+    }
+
     function _handleKeyDown(e) {
         if (typeof currentView === 'undefined' || currentView !== 'fiscal') return;
         if (e.ctrlKey && e.key === 'F2') { e.preventDefault(); focusSearch(); }
         else if (e.ctrlKey && e.key === 'F3') { e.preventDefault(); lockStation(); }
         else if (e.ctrlKey && e.key === 'F4') { e.preventDefault(); checkPrinterState(true); }
         else if (e.ctrlKey && e.key === 'F6') { e.preventDefault(); emitCorteX(); }
+        else if (e.ctrlKey && e.key === 'F7') { e.preventDefault(); openReporteZModal(); }
         else if (e.ctrlKey && e.key === 'F10') { e.preventDefault(); if (typeof navigateTo === 'function') navigateTo('dashboard'); }
         else if (e.altKey && e.key === 'F1') { e.preventDefault(); openClientModal(); }
         else if (!e.ctrlKey && !e.altKey) {
@@ -941,6 +1203,8 @@ const NovaFiscalUI = (() => {
         lockStation,
         checkPrinterState,
         emitCorteX,
+        openReporteZModal,
+        confirmReporteZ,
         deleteSelectedLine,
         editSelectedQty,
         toggleSelectedPriceMode,
@@ -954,10 +1218,13 @@ const NovaFiscalUI = (() => {
         pickClient,
         saveClientModal,
         openTotalizarModal,
+        toggleMixedPayUI,
+        recalcMixedPay,
         confirmTotalizar,
         openCreditNoteModal,
         confirmNotaCredito,
-        openFiscalHistoryModal
+        openFiscalHistoryModal,
+        openXZHistoryModal
     };
 })();
 

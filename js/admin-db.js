@@ -892,6 +892,26 @@ const NovaDB = (function () {
         return sale;
     }
 
+    function getFiscalReportsLog() {
+        return _read('fiscal_reports_log', []);
+    }
+
+    function logFiscalReport(entry) {
+        if (!entry) return null;
+        const logs = getFiscalReportsLog();
+        const now = new Date();
+        const item = Object.assign({
+            id: (entry.tipo === 'Z' ? 'RZ-' : 'RX-') + Date.now().toString().slice(-6),
+            timestamp: now.getTime(),
+            fechaStr: now.toLocaleDateString('es-VE'),
+            horaStr: now.toLocaleTimeString('es-VE', { hour: '2-digit', minute: '2-digit', hour12: true })
+        }, entry);
+        logs.unshift(item);
+        if (logs.length > 300) logs.length = 300;
+        _write('fiscal_reports_log', logs);
+        return item;
+    }
+
     function voidSale(saleId, motivo = "Anulación solicitada en mostrador", responsable = "Responsable") {
         if (!saleId) return { success: false, message: "ID de comprobante no especificado." };
         const sales = getSales();
@@ -1747,6 +1767,8 @@ const NovaDB = (function () {
         getSales,
         registerSale,
         updateSaleFiscalData,
+        getFiscalReportsLog,
+        logFiscalReport,
         voidSale,
         markSaleCreditPaid,
         isSalePendingCredit,

@@ -82,6 +82,25 @@ const impresoraFiscalService = (() => {
         return (serialMatch && serialMatch[1]) ? serialMatch[1] : 'Z7C7001725';
     }
 
+    function parseS1Full(rawText) {
+        if (!rawText) return null;
+        const str = String(rawText);
+        const s1Idx = str.indexOf('S1');
+        const parts = s1Idx !== -1
+            ? str.slice(s1Idx).split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+            : [];
+        const dailyCents = (parts[1] && /^\d+$/.test(parts[1])) ? parseInt(parts[1], 10) : 0;
+        return {
+            lastInvoiceNumber: extractFiscalNumberFromS1(str),
+            invoiceCount: (parts[3] && /^\d+$/.test(parts[3])) ? parseInt(parts[3], 10) : null,
+            lastCreditNoteNumber: extractCreditNoteNumberFromS1(str),
+            lastZNumber: (parts[9] && /^\d+$/.test(parts[9])) ? parts[9] : null,
+            dailyTotalBs: +(dailyCents / 100).toFixed(2),
+            rif: (parts[13] && /^[JVGECP]-?\d+/i.test(parts[13])) ? parts[13] : null,
+            serialFiscal: extractSerialFromS1(str)
+        };
+    }
+
     async function _requestJson(endpoint, options = {}, timeoutMs = DEFAULT_TIMEOUT_MS) {
         const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
         const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
@@ -105,11 +124,14 @@ const impresoraFiscalService = (() => {
             }
 
             if (!res.ok || !data || data.ok === false) {
+                const defaultMsg = (res.status === 404)
+                    ? `Endpoint ${endpoint} no disponible (404). Reinicia "node server.js" en puente-impresora.`
+                    : `Error HTTP ${res.status} del puente fiscal`;
                 return {
                     ok: false,
                     offline: false,
                     status: res.status,
-                    error: (data && data.error) ? data.error : `Error HTTP ${res.status} del puente fiscal`
+                    error: (data && data.error) ? data.error : defaultMsg
                 };
             }
             return Object.assign({ ok: true, offline: false }, data);
@@ -274,6 +296,15 @@ const impresoraFiscalService = (() => {
         return await _requestJson('/reporte-x', { method: 'POST' }, PRINT_TIMEOUT_MS);
     }
 
+    async function emitirReporteZ() {
+        const res = await _requestJson('/reporte-z', { method: 'POST' }, PRINT_TIMEOUT_MS);
+        if (res && res.ok) {
+            const lastNum = extractFiscalNumberFromS1(res.detalle || res.datos || '');
+            if (lastNum) _lastStatus.lastInvoiceNumber = lastNum;
+        }
+        return res;
+    }
+
     async function anularDocumentoAbierto() {
         return await _requestJson('/anular', { method: 'POST' }, PRINT_TIMEOUT_MS);
     }
@@ -289,9 +320,11 @@ const impresoraFiscalService = (() => {
         imprimirNotaCredito,
         imprimirNoFiscal,
         emitirReporteX,
+        emitirReporteZ,
         anularDocumentoAbierto,
         extractFiscalNumberFromS1,
         extractSerialFromS1,
+        parseS1Full,
         getLastStatus
     };
 })();

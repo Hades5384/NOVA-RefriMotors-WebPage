@@ -398,6 +398,64 @@ function saveRatesFromModal() {
     applySystemRates(bcvInput, intInput, { closeRateModal: true });
 }
 
+async function fetchOfficialBcvRateToModal() {
+    const btn = document.getElementById('btnFetchBcvToday');
+    const bcvInput = document.getElementById('rateModalBcvInput');
+    const origText = btn ? btn.innerHTML : '';
+    if (btn) { btn.disabled = true; btn.textContent = 'Consultando...'; }
+
+    let fetchedRate = null;
+    let sourceLabel = '';
+
+    // 1. Fuente primaria con mayor precisión decimal desde BCV
+    try {
+        const res = await fetch('https://pydolarve.org/api/v1/dollar?page=bcv');
+        if (res.ok) {
+            const d = await res.json();
+            const val = parseFloat(d && d.monitors && d.monitors.usd && (d.monitors.usd.price || d.monitors.usd.price_old));
+            if (!isNaN(val) && val > 0) {
+                fetchedRate = +val.toFixed(4);
+                sourceLabel = 'PyDolarVE (BCV Directo)';
+            }
+        }
+    } catch (_) {}
+
+    // 2. Respaldo DolarAPI
+    if (!fetchedRate) {
+        try {
+            const res2 = await fetch('https://ve.dolarapi.com/v1/dolares/oficial');
+            if (res2.ok) {
+                const data2 = await res2.json();
+                const val2 = parseFloat(data2 && (data2.promedio || data2.precio || data2.valor));
+                if (!isNaN(val2) && val2 > 0) {
+                    fetchedRate = +val2.toFixed(4);
+                    sourceLabel = 'DolarAPI (BCV Oficial)';
+                }
+            }
+        } catch (_) {}
+    }
+
+    if (btn) { btn.disabled = false; btn.innerHTML = origText; }
+
+    if (fetchedRate && bcvInput) {
+        bcvInput.value = fetchedRate.toFixed(2);
+        const exactStr = String(fetchedRate);
+        if (typeof showNovaAlert === 'function') {
+            showNovaAlert({
+                title: 'Tasa BCV Consultada',
+                message: `Valor recibido de <b>${sourceLabel}</b>: <b>Bs. ${exactStr}</b>.<br>Si hay milésimas de diferencia respecto a bcv.org.ve, puedes ajustarlo directo en la casilla antes de guardar.`,
+                type: 'success'
+            });
+        }
+    } else if (typeof showNovaAlert === 'function') {
+        showNovaAlert({
+            title: 'No se pudo consultar en línea',
+            message: 'Sin respuesta de los servicios BCV en este momento. Ingresa la tasa manualmente.',
+            type: 'warning'
+        });
+    }
+}
+
 function saveRatesFromDashboard() {
     const bcvInput = document.getElementById('dashBcvInput');
     const intInput = document.getElementById('dashInternalInput');
@@ -2072,8 +2130,35 @@ function onPaymentMethodChange() {
     onDocTypeChange();
 }
 
+function togglePOSMixedPayUI() {
+    const chk = document.getElementById('coMixedPayCheck');
+    const box = document.getElementById('coMixedPayBox');
+    if (box) box.style.display = (chk && chk.checked) ? 'block' : 'none';
+    const totBsEl = document.getElementById('coTotalBs');
+    const totalBs = totBsEl ? (parseFloat(totBsEl.textContent.replace(/[^\d.,]/g, '').replace(/\./g, '').replace(',', '.')) || 0) : 0;
+    const amt1El = document.getElementById('coPay1AmountBs');
+    if (chk && chk.checked && amt1El && !amt1El.value && totalBs > 0) {
+        amt1El.value = (totalBs / 2).toFixed(2);
+    }
+    recalcPOSMixedPay();
+}
+
+function recalcPOSMixedPay() {
+    const totBsEl = document.getElementById('coTotalBs');
+    const totalBs = totBsEl ? (parseFloat(totBsEl.textContent.replace(/[^\d.,]/g, '').replace(/\./g, '').replace(',', '.')) || 0) : 0;
+    const amt1 = parseFloat(document.getElementById('coPay1AmountBs')?.value) || 0;
+    const rest = Math.max(0, +(totalBs - amt1).toFixed(2));
+    const readout = document.getElementById('coPay2RestReadout');
+    if (readout) readout.textContent = `Bs. ${rest.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
 function openCheckoutModal() {
     if (posCart.length === 0) return;
+
+    const mixChk = document.getElementById('coMixedPayCheck');
+    const mixBox = document.getElementById('coMixedPayBox');
+    if (mixChk) mixChk.checked = false;
+    if (mixBox) mixBox.style.display = 'none';
 
     // Precargar cliente en el badge informativo del modal
     const cust = posSelectedCustomer || { nombre: 'Cliente Mostrador (Contado)', rif: 'V-00000000', telefono: '' };
@@ -2233,7 +2318,28 @@ async function finalizeSale() {
     const activeUser = (typeof NovaUsers !== 'undefined') ? NovaUsers.getCurrentUser() : { id: 'MASTER', name: 'MASTER' };
     const originalOrigin = window._currentHeldSaleOrigin;
 
-    const isCredit = !isQuote && (payMethod === 'Crédito');
+    const isMixedPOS = !isQuote && !!document.getElementById('coMixedPayCheck')?.checked;
+    const isCredit = !isQuote && !isMixedPOS && (payMethod === 'Crédito');
+    let metodosPagoList = isQuote ? [] : [{
+        metodo: payMethod,
+        montoUSD: totalUSD,
+        montoBs: isCredit ? 0 : totalBs,
+        referencia: refNum,
+        banco: isCredit ? 'Cuenta por Cobrar' : payBank
+    }];
+    if (isMixedPOS && totalBs > 0) {
+        const rawM1 = parseFloat(document.getElementById('coPay1AmountBs')?.value) || 0;
+        const m1Bs = Math.min(Math.max(0.01, +rawM1.toFixed(2)), Math.max(0.01, +(totalBs - 0.01).toFixed(2)));
+        const m2Bs = Math.max(0, +(totalBs - m1Bs).toFixed(2));
+        const tasaAct = parseFloat(settings.tasaBCV) || 915.75;
+        const m2Method = document.getElementById('coPaymentMethod2')?.value || 'Pago Móvil';
+        const m2Ref = document.getElementById('coPaymentRef2')?.value.trim() || '';
+        metodosPagoList = [
+            { metodo: payMethod, montoUSD: +(m1Bs / tasaAct).toFixed(2), montoBs: m1Bs, referencia: refNum, banco: payBank },
+            { metodo: m2Method, montoUSD: +(m2Bs / tasaAct).toFixed(2), montoBs: m2Bs, referencia: m2Ref, banco: payBank }
+        ];
+    }
+
     const saleRecord = {
         cliente: {
             nombre: custName,
@@ -2254,13 +2360,7 @@ async function finalizeSale() {
         pagadoCredito: false,
         estadoPago: isCredit ? 'pendiente' : 'pagado',
         banco: (isQuote || isCredit) ? null : payBank,
-        metodosPago: isQuote ? [] : [{
-            metodo: payMethod,
-            montoUSD: totalUSD,
-            montoBs: isCredit ? 0 : totalBs,
-            referencia: refNum,
-            banco: isCredit ? 'Cuenta por Cobrar' : payBank
-        }],
+        metodosPago: metodosPagoList,
         vendedor: originalOrigin ? (originalOrigin.estacion || originalOrigin.vendedor) : activeUser.name,
         cajero: activeUser.name,
         pedIdOriginal: originalOrigin ? originalOrigin.id : null
@@ -2392,756 +2492,6 @@ async function openSaleInvoiceById(saleId) {
     }
 
     await generateInvoiceDocument(sale);
-}
-
-// ==========================================
-// GENERACIÓN DE DOCUMENTOS (CANVAS TÉRMICO / NOTA DE DESPACHO)
-// ==========================================
-function loadTicketImage(src) {
-    return new Promise((resolve) => {
-        const targetSrc = (typeof NOVA_FACTURA_BASE64 !== 'undefined' && NOVA_FACTURA_BASE64) ? NOVA_FACTURA_BASE64 : src;
-        const img = new Image();
-        let settled = false;
-        const done = (res) => {
-            if (!settled) {
-                settled = true;
-                resolve(res);
-            }
-        };
-        img.onload = () => done(img);
-        img.onerror = () => done(null);
-        img.src = targetSrc;
-        if (img.complete && img.naturalWidth > 0) {
-            done(img);
-        }
-        setTimeout(() => {
-            if (img.complete && img.naturalWidth > 0) done(img);
-            else done(null);
-        }, 600);
-    });
-}
-
-async function generateInvoiceDocument(sale) {
-    window._lastGeneratedSale = sale;
-    const modal = document.getElementById('invoiceDocModal');
-    const titleEl = document.getElementById('docModalBadge');
-
-    try {
-        let docHeaderTitle = "NOTA DE DESPACHO";
-        if (sale.tipoDocumento === 'factura') docHeaderTitle = "FACTURA";
-        else if (sale.tipoDocumento === 'presupuesto') docHeaderTitle = "PRESUPUESTO";
-        else if (sale.tipoDocumento === 'nota_entrega') docHeaderTitle = "NOTA DE DESPACHO";
-
-        if (titleEl) {
-            titleEl.innerText = docHeaderTitle;
-        }
-
-        const settings = (typeof NovaDB !== 'undefined' && NovaDB.getSettings) ? NovaDB.getSettings() : { tasaBCV: 914.02, tasaInterna: 1050 };
-
-        const isPresupuesto = (sale.tipoDocumento === 'presupuesto');
-        const isFactura = (sale.tipoDocumento === 'factura');
-
-        // Determinar método de pago principal y moneda de forma unificada
-        const { primaryMethod, isUSD, refNum, methodLabel } = getSalePaymentInfo(sale);
-        const tasa = Number(sale.tasaBCV) || Number(settings.tasaBCV) || 915.75;
-
-        const totalProductosVendidos = (sale.items || []).reduce((acc, it) => acc + (parseInt(it.quantity) || 1), 0);
-        const ivaData = isFactura ? _computeInvoiceIvaBreakdown(sale, settings, isUSD, tasa) : null;
-
-        // Cargar logotipo oficial para encabezado (prioriza Data URI Base64 seguro)
-        let headerImg = null;
-        try {
-            headerImg = await loadTicketImage('assets/nova-factura.png');
-        } catch (imgErr) {
-            console.warn("Aviso al cargar headerImg:", imgErr);
-        }
-
-        // Canvas de Alta Definición Térmica
-        const canvas = document.createElement('canvas');
-        const SCALE = 2;
-        const WIDTH = 380 * SCALE;
-        const PAD = 16 * SCALE;
-        const FONT_MONO = "'Courier New', Consolas, 'Lucida Console', Monaco, monospace";
-
-        // Estimación dinámica de altura (ajusta espacio extra para IVA, Mayorista y Tasa BCV)
-        const extraFacturaH = isFactura ? (ivaData && ivaData.exento > 0.005 ? 54 : 38) : (isPresupuesto ? -18 : 0);
-        const extraTasaH = (!isUSD) ? 22 : 0;
-        const extraMayorH = sale.modoMayor ? 18 : 0;
-        const estimatedH = Math.ceil((415 + extraFacturaH + extraTasaH + extraMayorH + ((sale.items ? sale.items.length : 0) * 38) + (PAD * 2)) * SCALE);
-        canvas.width = WIDTH;
-        canvas.height = estimatedH;
-
-        const ctx = canvas.getContext('2d');
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, WIDTH, estimatedH);
-        ctx.fillStyle = '#000000';
-        ctx.textBaseline = 'top';
-
-        let curY = PAD;
-
-        // Helper línea discontinua
-        function drawDashedLine(y) {
-            ctx.strokeStyle = '#000000';
-            ctx.lineWidth = 1.2 * SCALE;
-            ctx.setLineDash([5 * SCALE, 4 * SCALE]);
-            ctx.beginPath();
-            ctx.moveTo(PAD, y);
-            ctx.lineTo(WIDTH - PAD, y);
-            ctx.stroke();
-            ctx.setLineDash([]);
-        }
-
-        // 1. ENCABEZADO: Imagen de cabecera centrada y título de documento
-        if (headerImg && headerImg.naturalWidth > 0) {
-            const imgW = 280 * SCALE;
-            const imgH = Math.round(imgW * (headerImg.naturalHeight / headerImg.naturalWidth));
-            const imgX = (WIDTH - imgW) / 2;
-            ctx.drawImage(headerImg, imgX, curY, imgW, imgH);
-            curY += imgH + (12 * SCALE);
-        }
-
-        ctx.font = `bold ${17 * SCALE}px ${FONT_MONO}`;
-        ctx.textAlign = 'center';
-        ctx.fillText(docHeaderTitle, WIDTH / 2, curY);
-        curY += 24 * SCALE;
-
-        // 2. DATOS DEL CLIENTE
-        const custNombre = (sale.cliente && sale.cliente.nombre ? sale.cliente.nombre : 'CLIENTE MOSTRADOR').toUpperCase();
-        const custRif = (sale.cliente && sale.cliente.rif ? sale.cliente.rif : 'V-00000000').toUpperCase();
-        const custDir = (sale.cliente && sale.cliente.direccion ? sale.cliente.direccion : 'CABIMAS, EDO. ZULIA').toUpperCase();
-        const custPhone = (sale.cliente && sale.cliente.telefono ? sale.cliente.telefono : '').toUpperCase();
-
-        const colValX = PAD + (100 * SCALE);
-        ctx.textAlign = 'left';
-
-        ctx.font = `bold ${11.5 * SCALE}px ${FONT_MONO}`;
-        ctx.fillText("NOMBRE:", PAD, curY);
-        ctx.fillText(custNombre.length > 25 ? custNombre.substring(0, 24) + '..' : custNombre, colValX, curY);
-        curY += 16 * SCALE;
-
-        ctx.fillText("RIF:", PAD, curY);
-        ctx.fillText(custRif, colValX, curY);
-        curY += 16 * SCALE;
-
-        if (custPhone) {
-            ctx.fillText("TELEFONO:", PAD, curY);
-            ctx.fillText(custPhone, colValX, curY);
-            curY += 16 * SCALE;
-        }
-        curY += 6 * SCALE;
-
-        // 3. LÍNEA DISCONTINUA & DATOS DEL COMPROBANTE
-        drawDashedLine(curY);
-        curY += 12 * SCALE;
-
-        const docNumStr = String(sale.id || '1').replace(/\D/g, '').padStart(8, '0');
-        ctx.font = `bold ${12 * SCALE}px ${FONT_MONO}`;
-        ctx.textAlign = 'left';
-        ctx.fillText(`${docHeaderTitle}:`, PAD, curY);
-        ctx.textAlign = 'right';
-        ctx.fillText(docNumStr, WIDTH - PAD, curY);
-        curY += 16 * SCALE;
-
-        ctx.font = `bold ${11.5 * SCALE}px ${FONT_MONO}`;
-        ctx.textAlign = 'left';
-        ctx.fillText(`FECHA: ${sale.fechaStr || ''}`, PAD, curY);
-        ctx.textAlign = 'right';
-        ctx.fillText(`HORA: ${sale.horaStr || ''}`, WIDTH - PAD, curY);
-        curY += 16 * SCALE;
-
-        if (!isUSD) {
-            ctx.font = `bold ${11 * SCALE}px ${FONT_MONO}`;
-            ctx.textAlign = 'left';
-            ctx.fillText(`TASA BCV: Bs. ${tasa.toFixed(2)}`, PAD, curY);
-            curY += 16 * SCALE;
-        }
-        if (sale.modoMayor) {
-            ctx.font = `bold ${10.5 * SCALE}px ${FONT_MONO}`;
-            ctx.textAlign = 'left';
-            ctx.fillText("MODALIDAD: VENTA AL MAYOR (5%)", PAD, curY);
-            curY += 15 * SCALE;
-        }
-        curY += 2 * SCALE;
-
-        // 4. LÍNEA DISCONTINUA & LISTA DE PRODUCTOS (MONEDA SEGÚN PAGO)
-        drawDashedLine(curY);
-        curY += 12 * SCALE;
-
-        ctx.font = `bold ${12 * SCALE}px ${FONT_MONO}`;
-        ctx.textAlign = 'left';
-        ctx.fillText("DESCRIPCION", PAD, curY);
-        curY += 16 * SCALE;
-
-        if (Array.isArray(sale.items)) {
-            sale.items.forEach(it => {
-                const hp = _resolveHistoricalItemPrices(it, sale, settings, isUSD, tasa);
-
-                // Renglón 1: Descripción en mayúsculas
-                ctx.font = `bold ${11 * SCALE}px ${FONT_MONO}`;
-                ctx.textAlign = 'left';
-                const itName = (it.name || it.id || '').toUpperCase();
-                ctx.fillText(itName.length > 34 ? itName.substring(0, 32) + '..' : itName, PAD, curY);
-                curY += 14 * SCALE;
-
-                // Renglón 2: Código   Cant x PrecioUnit (sin duplicar total cuando cant = 1)
-                ctx.font = `bold ${11 * SCALE}px ${FONT_MONO}`;
-                ctx.textAlign = 'left';
-
-                if (isUSD) {
-                    ctx.fillText(`${it.id}    ${hp.qty} x $${hp.unitPriceUSD.toFixed(2)}`, PAD, curY);
-                    if (hp.qty > 1) {
-                        ctx.textAlign = 'right';
-                        ctx.fillText(`$${hp.lineTotalUSD.toFixed(2)}`, WIDTH - PAD, curY);
-                    }
-                } else {
-                    ctx.fillText(`${it.id}    ${hp.qty} x Bs. ${hp.unitPriceBs.toFixed(2)}`, PAD, curY);
-                    if (hp.qty > 1) {
-                        ctx.textAlign = 'right';
-                        ctx.fillText(`Bs. ${hp.lineTotalBs.toFixed(2)}`, WIDTH - PAD, curY);
-                    }
-                }
-                if (it.serial) {
-                    curY += 13 * SCALE;
-                    ctx.textAlign = 'left';
-                    ctx.font = `bold ${9.5 * SCALE}px ${FONT_MONO}`;
-                    ctx.fillText(`S/N: ${String(it.serial).toUpperCase().substring(0, 28)}`, PAD, curY);
-                }
-                curY += 18 * SCALE;
-            });
-        }
-        curY += 4 * SCALE;
-
-        // 5. LÍNEA DISCONTINUA & DESGLOSE IVA (SOLO FACTURA) + TOTAL Y FORMA DE PAGO
-        drawDashedLine(curY);
-        curY += 12 * SCALE;
-
-        // DESGLOSE DE IVA INCLUIDO ÚNICAMENTE PARA FACTURA
-        if (isFactura && ivaData) {
-            const fmtVal = (v) => isUSD ? `$${v.toFixed(2)}` : `Bs. ${v.toFixed(2)}`;
-            ctx.font = `bold ${11 * SCALE}px ${FONT_MONO}`;
-
-            ctx.textAlign = 'left';
-            ctx.fillText("BASE IMPONIBLE:", PAD, curY);
-            ctx.textAlign = 'right';
-            ctx.fillText(fmtVal(ivaData.baseImponible), WIDTH - PAD, curY);
-            curY += 16 * SCALE;
-
-            if (ivaData.exento > 0.005) {
-                ctx.textAlign = 'left';
-                ctx.fillText("EXENTO:", PAD, curY);
-                ctx.textAlign = 'right';
-                ctx.fillText(fmtVal(ivaData.exento), WIDTH - PAD, curY);
-                curY += 16 * SCALE;
-            }
-
-            ctx.textAlign = 'left';
-            ctx.fillText(`IVA (${ivaData.ivaPctLabel}%):`, PAD, curY);
-            ctx.textAlign = 'right';
-            ctx.fillText(fmtVal(ivaData.ivaTotal), WIDTH - PAD, curY);
-            curY += 18 * SCALE;
-        }
-
-        // TOTAL EN LA MONEDA DE PAGO
-        ctx.font = `bold ${13 * SCALE}px ${FONT_MONO}`;
-        ctx.textAlign = 'left';
-        ctx.fillText("TOTAL", PAD, curY);
-        ctx.textAlign = 'right';
-        if (isUSD) {
-            ctx.fillText(`$${sale.totalUSD.toFixed(2)}`, WIDTH - PAD, curY);
-        } else {
-            ctx.fillText(`Bs. ${sale.totalBs.toFixed(2)}`, WIDTH - PAD, curY);
-        }
-        curY += 18 * SCALE;
-
-        // TOTAL PRODUCTOS
-        ctx.font = `bold ${12 * SCALE}px ${FONT_MONO}`;
-        ctx.textAlign = 'left';
-        ctx.fillText(isPresupuesto ? "TOTAL PRODUCTOS COTIZADOS:" : "TOTAL PRODUCTOS VENDIDOS:", PAD, curY);
-        ctx.textAlign = 'right';
-        ctx.fillText(String(totalProductosVendidos), WIDTH - PAD, curY);
-        curY += 18 * SCALE;
-
-        // 6. LÍNEA DISCONTINUA & AVISO LEGAL INFERIOR (CENTRALIZADO)
-        drawDashedLine(curY);
-        curY += 14 * SCALE;
-        ctx.font = `bold ${9.5 * SCALE}px ${FONT_MONO}`;
-        ctx.textAlign = 'center';
-        ctx.fillText("*** CONSERVE SU RECIBO PARA CUALQUIER RECLAMO ***", WIDTH / 2, curY);
-        curY += 14 * SCALE;
-        ctx.fillText("**** LAS PIEZAS ELECTRICAS NO TIENEN GARANTIA ****", WIDTH / 2, curY);
-        curY += 16 * SCALE;
-
-        // Asignar imagen a la vista previa del modal con fallback de seguridad
-        const imgEl = document.getElementById('invoiceDocImg');
-        let dataUrl = '';
-        try {
-            dataUrl = canvas.toDataURL('image/png');
-            if (imgEl) {
-                imgEl.src = dataUrl;
-                imgEl.style.display = 'block';
-            }
-            window._lastGeneratedDocUrl = dataUrl;
-        } catch (exportErr) {
-            console.warn("Aviso toDataURL:", exportErr);
-            if (imgEl && imgEl.parentNode) {
-                imgEl.style.display = 'none';
-                let fbCanvas = document.getElementById('invoiceDocCanvasFallback');
-                if (!fbCanvas) {
-                    fbCanvas = document.createElement('canvas');
-                    fbCanvas.id = 'invoiceDocCanvasFallback';
-                    imgEl.parentNode.appendChild(fbCanvas);
-                }
-                fbCanvas.width = canvas.width;
-                fbCanvas.height = canvas.height;
-                fbCanvas.style.maxWidth = '100%';
-                fbCanvas.style.boxShadow = 'var(--shadow-md)';
-                fbCanvas.style.borderRadius = '4px';
-                fbCanvas.style.background = '#ffffff';
-                fbCanvas.style.display = 'block';
-                const fbCtx = fbCanvas.getContext('2d');
-                fbCtx.drawImage(canvas, 0, 0);
-            }
-        }
-
-        window._lastGeneratedDocName = `${docHeaderTitle.replace(/\s+/g, '_')}-${docNumStr}.png`;
-
-        if (modal) modal.classList.add('active');
-    } catch (fatalErr) {
-        console.error("Error al generar comprobante:", fatalErr);
-        if (modal) modal.classList.add('active');
-        showNovaAlert({
-            title: "Comprobante Registrado",
-            message: `La venta #${sale.id || ''} se registró correctamente con éxito en el sistema.`,
-            type: "success"
-        });
-    }
-}
-
-function _escThermal(str) {
-    return String(str || '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
-}
-
-/**
- * Genera el HTML vectorial de alta nitidez para impresora térmica POS-58
- * Calibrado para Jaltech 40021 / OCPP-586-U — Papel 58(48) x 210 mm a 203 DPI
- */
-function buildThermal58mmHTML(sale) {
-    const settings = (typeof NovaDB !== 'undefined' && NovaDB.getSettings)
-        ? NovaDB.getSettings()
-        : { tasaBCV: 915.75, tasaInterna: 1050, empresa: {} };
-    const emp = settings.empresa || {};
-
-    const isPresupuesto = (sale.tipoDocumento === 'presupuesto');
-    const isFactura = (sale.tipoDocumento === 'factura');
-
-    let docHeaderTitle = "NOTA DE DESPACHO";
-    if (isFactura) docHeaderTitle = "FACTURA";
-    else if (isPresupuesto) docHeaderTitle = "PRESUPUESTO";
-    else if (sale.tipoDocumento === 'nota_entrega') docHeaderTitle = "NOTA DE DESPACHO";
-
-    // Determinar método de pago principal y moneda de forma unificada
-    const { primaryMethod, isUSD, refNum, methodLabel } = getSalePaymentInfo(sale);
-    const tasa = Number(sale.tasaBCV) || Number(settings.tasaBCV) || 915.75;
-
-    const ivaData = isFactura ? _computeInvoiceIvaBreakdown(sale, settings, isUSD, tasa) : null;
-    const fmtThermalVal = (v) => isUSD ? `$${v.toFixed(2)}` : `Bs.${v.toFixed(2)}`;
-    const ivaBlockHtml = (isFactura && ivaData)
-        ? `
-        <div class="row">
-            <span>BASE IMPONIBLE:</span>
-            <span class="nowrap">${fmtThermalVal(ivaData.baseImponible)}</span>
-        </div>
-        ${ivaData.exento > 0.005 ? `<div class="row"><span>EXENTO:</span><span class="nowrap">${fmtThermalVal(ivaData.exento)}</span></div>` : ''}
-        <div class="row">
-            <span>IVA (${ivaData.ivaPctLabel}%):</span>
-            <span class="nowrap">${fmtThermalVal(ivaData.ivaTotal)}</span>
-        </div>
-        `
-        : '';
-
-    const docNumStr = String(sale.id || '1').replace(/\D/g, '').padStart(8, '0');
-    const custNombre = (sale.cliente && sale.cliente.nombre ? sale.cliente.nombre : 'CLIENTE MOSTRADOR').toUpperCase();
-    const custRif = (sale.cliente && sale.cliente.rif ? sale.cliente.rif : 'V-00000000').toUpperCase();
-    const custDir = (sale.cliente && sale.cliente.direccion ? sale.cliente.direccion : 'CABIMAS, EDO. ZULIA').toUpperCase();
-    const custPhone = (sale.cliente && sale.cliente.telefono ? sale.cliente.telefono : '').toUpperCase();
-    const totalProductosVendidos = (sale.items || []).reduce((acc, it) => acc + (parseInt(it.quantity) || 1), 0);
-
-    const empRif = (emp.rif || 'J-50440199-4').toUpperCase();
-    const empTel = emp.telefono || '+58 424-6192394';
-    const empDir = emp.direccion || 'Av. Carabobo, Cabimas, Zulia';
-
-    const logoSrc = (typeof NOVA_FACTURA_BASE64 !== 'undefined' && NOVA_FACTURA_BASE64)
-        ? NOVA_FACTURA_BASE64
-        : 'assets/nova-factura.png';
-
-    let itemsHtml = '';
-    if (Array.isArray(sale.items)) {
-        sale.items.forEach(it => {
-            const hp = _resolveHistoricalItemPrices(it, sale, settings, isUSD, tasa);
-
-            let leftCalc = '';
-            let rightTotal = '';
-            if (isUSD) {
-                leftCalc = hp.qty > 1
-                    ? `${_escThermal(it.id)} &nbsp; ${hp.qty}x$${hp.unitPriceUSD.toFixed(2)}`
-                    : `${_escThermal(it.id)} &nbsp; ${hp.qty} und.`;
-                rightTotal = `$${hp.lineTotalUSD.toFixed(2)}`;
-            } else {
-                leftCalc = `${_escThermal(it.id)} &nbsp; ${hp.qty} und.`;
-                rightTotal = `Bs.${hp.lineTotalBs.toFixed(2)}`;
-            }
-
-            itemsHtml += `
-                <div class="item-block">
-                    <div class="item-name">${_escThermal((it.name || it.id || '').toUpperCase())}</div>
-                    ${it.serial ? `<div class="row-wrap" style="font-size:7pt; margin-bottom:0.4mm;">S/N: ${_escThermal(String(it.serial).toUpperCase())}</div>` : ''}
-                    <div class="item-calc">
-                        <span class="nowrap">${leftCalc}</span>
-                        <span class="nowrap">${rightTotal}</span>
-                    </div>
-                </div>
-            `;
-        });
-    }
-
-    const totalFormatted = isUSD
-        ? `$${(Number(sale.totalUSD) || 0).toFixed(2)}`
-        : `Bs.${(Number(sale.totalBs) || 0).toFixed(2)}`;
-
-    return `<!DOCTYPE html>
-<html lang="es">
-<head>
-<meta charset="UTF-8">
-<title>${_escThermal(docHeaderTitle)} ${docNumStr}</title>
-<style>
-    @page {
-        size: 58mm auto;
-        margin: 0mm;
-    }
-    * {
-        box-sizing: border-box;
-        -webkit-print-color-adjust: exact !important;
-        print-color-adjust: exact !important;
-    }
-    html, body {
-        margin: 0;
-        padding: 0;
-        width: 47mm;
-        max-width: 47mm;
-        background: #ffffff;
-        color: #000000;
-        font-family: Arial, Helvetica, "Segoe UI", sans-serif;
-        font-size: 8.5pt;
-        line-height: 1.24;
-        font-weight: 600;
-    }
-    .ticket-58 {
-        width: 47mm;
-        padding: 1mm 1.2mm 10mm 1.2mm;
-    }
-    .logo {
-        display: block;
-        width: 34mm;
-        max-width: 100%;
-        height: auto;
-        margin: 0 auto 1.2mm auto;
-        filter: grayscale(100%) contrast(400%);
-    }
-    .company-meta {
-        font-size: 7.4pt;
-        font-weight: 700;
-        line-height: 1.22;
-        text-align: center;
-        color: #000000;
-        margin-bottom: 1.5mm;
-    }
-    .doc-title {
-        font-size: 10.5pt;
-        font-weight: 800;
-        text-align: center;
-        letter-spacing: 0.4px;
-        margin: 1.5mm 0;
-        padding: 1mm 0;
-        border-top: 1.5px solid #000000;
-        border-bottom: 1.5px solid #000000;
-    }
-    .divider {
-        border: none;
-        border-top: 1.2px dashed #000000;
-        margin: 1.8mm 0;
-    }
-    .divider-solid {
-        border: none;
-        border-top: 1.5px solid #000000;
-        margin: 1.8mm 0;
-    }
-    .row {
-        display: flex;
-        justify-content: space-between;
-        align-items: baseline;
-        gap: 1.5mm;
-        font-size: 8pt;
-        font-weight: 700;
-        margin-bottom: 0.6mm;
-    }
-    .row-wrap {
-        font-size: 7.8pt;
-        font-weight: 700;
-        margin-bottom: 0.6mm;
-        word-wrap: break-word;
-        overflow-wrap: break-word;
-    }
-    .nowrap {
-        white-space: nowrap;
-    }
-    .section-head {
-        display: flex;
-        justify-content: space-between;
-        font-size: 7.8pt;
-        font-weight: 800;
-        margin-bottom: 1.2mm;
-        padding-bottom: 0.6mm;
-        border-bottom: 1px solid #000000;
-    }
-    .item-block {
-        margin-bottom: 1.6mm;
-        padding-bottom: 1mm;
-        border-bottom: 1px dotted #000000;
-    }
-    .item-block:last-child {
-        border-bottom: none;
-        margin-bottom: 0;
-        padding-bottom: 0;
-    }
-    .item-name {
-        font-size: 7.8pt;
-        font-weight: 700;
-        line-height: 1.18;
-        word-wrap: break-word;
-        overflow-wrap: break-word;
-        margin-bottom: 0.5mm;
-    }
-    .item-calc {
-        display: flex;
-        justify-content: space-between;
-        align-items: baseline;
-        gap: 1mm;
-        font-size: 7.8pt;
-        font-weight: 700;
-    }
-    .total-row {
-        display: flex;
-        justify-content: space-between;
-        align-items: baseline;
-        font-size: 11pt;
-        font-weight: 800;
-        margin: 1.5mm 0 1mm 0;
-    }
-    .footer-note {
-        font-size: 7.2pt;
-        font-weight: 700;
-        text-align: center;
-        line-height: 1.28;
-        margin-top: 2mm;
-    }
-</style>
-</head>
-<body>
-    <div class="ticket-58">
-        <img class="logo" src="${logoSrc}" alt="NOVA REFRIMOTORS">
-        <div class="company-meta">
-            RIF: ${_escThermal(empRif)}<br>
-            ${_escThermal(empDir)}<br>
-            TELF: ${_escThermal(empTel)}
-        </div>
-
-        <div class="doc-title">${_escThermal(docHeaderTitle)}</div>
-
-        <div class="row">
-            <span>NRO:</span>
-            <span class="nowrap">${docNumStr}</span>
-        </div>
-        <div class="row">
-            <span>FECHA: ${_escThermal(sale.fechaStr || '')}</span>
-            <span class="nowrap">${_escThermal(sale.horaStr || '')}</span>
-        </div>
-        ${!isUSD ? `<div class="row"><span>TASA BCV:</span><span class="nowrap">Bs. ${tasa.toFixed(2)}</span></div>` : ''}
-        ${sale.modoMayor ? `<div class="row"><span>MODALIDAD:</span><span class="nowrap">VENTA AL MAYOR (5%)</span></div>` : ''}
-
-        <hr class="divider">
-
-        <div class="row-wrap"><b>CLIENTE:</b> ${_escThermal(custNombre)}</div>
-        <div class="row-wrap"><b>RIF/CI:</b> ${_escThermal(custRif)}</div>
-        ${custPhone ? `<div class="row-wrap"><b>TELF:</b> ${_escThermal(custPhone)}</div>` : ''}
-
-        <hr class="divider">
-
-        <div class="section-head">
-            <span>DESCRIPCION / CANT</span>
-            <span>TOTAL</span>
-        </div>
-
-        ${itemsHtml}
-
-        <hr class="divider-solid">
-
-        ${ivaBlockHtml}
-
-        <div class="total-row">
-            <span>TOTAL:</span>
-            <span class="nowrap">${totalFormatted}</span>
-        </div>
-
-        <div class="row">
-            <span>${isPresupuesto ? 'PRODUCTOS COTIZADOS:' : 'PRODUCTOS VENDIDOS:'}</span>
-            <span>${totalProductosVendidos}</span>
-        </div>
-
-        <hr class="divider">
-
-        <div class="footer-note">
-            CONSERVE SU RECIBO PARA RECLAMOS<br>
-            PIEZAS ELECTRICAS SIN GARANTIA<br>
-            *** GRACIAS POR SU COMPRA ***
-        </div>
-    </div>
-</body>
-</html>`;
-}
-
-function printThermalReceipt(sale) {
-    if (!sale) return;
-    const html = buildThermal58mmHTML(sale);
-
-    let iframe = document.getElementById('thermalPrintIframe');
-    if (iframe) iframe.remove();
-
-    iframe = document.createElement('iframe');
-    iframe.id = 'thermalPrintIframe';
-    iframe.style.position = 'fixed';
-    iframe.style.top = '-9999px';
-    iframe.style.left = '-9999px';
-    iframe.style.width = '58mm';
-    iframe.style.height = '1px';
-    iframe.style.border = 'none';
-    document.body.appendChild(iframe);
-
-    const doc = iframe.contentWindow.document;
-    doc.open();
-    doc.write(html);
-    doc.close();
-
-    const triggerPrint = () => {
-        try {
-            iframe.contentWindow.focus();
-            iframe.contentWindow.print();
-        } catch (e) {
-            console.warn("Error al invocar impresión térmica:", e);
-        }
-    };
-
-    const logoEl = doc.querySelector('img.logo');
-    if (logoEl && !logoEl.complete) {
-        let printed = false;
-        const safePrint = () => {
-            if (!printed) {
-                printed = true;
-                setTimeout(triggerPrint, 120);
-            }
-        };
-        logoEl.onload = safePrint;
-        logoEl.onerror = safePrint;
-        setTimeout(safePrint, 600);
-    } else {
-        setTimeout(triggerPrint, 150);
-    }
-}
-
-function _getFallbackDocumentDataUrl() {
-    let docUrl = window._lastGeneratedDocUrl;
-    if (!docUrl) {
-        const fbCanvas = document.getElementById('invoiceDocCanvasFallback');
-        if (fbCanvas) {
-            try { docUrl = fbCanvas.toDataURL('image/png'); } catch (e) { console.warn('[_getFallbackDocumentDataUrl]', e); }
-        }
-    }
-    return docUrl || '';
-}
-
-function printCurrentDocument() {
-    // Priorizar impresión vectorial nativa 58mm (alta nitidez en impresora térmica Jaltech POS-58)
-    if (window._lastGeneratedSale) {
-        printThermalReceipt(window._lastGeneratedSale);
-        return;
-    }
-
-    // Fallback a imagen solo si no existe el objeto de venta
-    const docUrl = _getFallbackDocumentDataUrl();
-    if (!docUrl) {
-        window.print();
-        return;
-    }
-    const w = window.open('', '_blank');
-    if (!w) {
-        window.print();
-        return;
-    }
-    w.document.write(`<!DOCTYPE html>
-<html>
-<head>
-    <meta charset="UTF-8">
-    <title>Imprimir Comprobante</title>
-    <style>
-        @page { margin: 0; size: 58mm auto; }
-        body { margin: 0; padding: 0; width: 47mm; background: #ffffff; }
-        img { width: 47mm; height: auto; filter: grayscale(100%) contrast(300%); }
-    </style>
-</head>
-<body>
-    <img src="${docUrl}" onload="setTimeout(()=>{ window.print(); window.close(); }, 250);">
-</body>
-</html>`);
-    w.document.close();
-}
-
-function printTestReceipt58mm() {
-    const settings = (typeof NovaDB !== 'undefined' && NovaDB.getSettings) ? NovaDB.getSettings() : { tasaBCV: 915.75 };
-    const now = new Date();
-    const testSale = {
-        id: 'PRUEBA-0001',
-        fechaStr: now.toLocaleDateString('es-VE'),
-        horaStr: now.toLocaleTimeString('es-VE', { hour: '2-digit', minute: '2-digit', hour12: true }),
-        tipoDocumento: 'factura',
-        tasaBCV: settings.tasaBCV || 915.75,
-        cliente: {
-            nombre: 'CLIENTE DE PRUEBA POS-58',
-            rif: 'V-12345678',
-            direccion: 'CABIMAS, EDO. ZULIA',
-            telefono: '0424-0000000'
-        },
-        items: [
-            { id: 'GAS002', name: 'Recarga de Gas Refrigerante R134a (Por Kilo)', quantity: 1, costoCompra: 13.26, porcentajeUtilidad: 30, iva: 16 },
-            { id: 'CAP001', name: 'Capacitor 45uF 440V Maxwell', quantity: 2, costoCompra: 4.31, porcentajeUtilidad: 30, iva: 16 }
-        ],
-        totalUSD: 33.00,
-        totalBs: +(33.00 * (settings.tasaBCV || 915.75)).toFixed(2),
-        metodosPago: [{ metodo: 'Punto de Venta' }],
-        vendedor: 'MASTER'
-    };
-    printThermalReceipt(testSale);
-}
-
-function downloadCurrentDocument() {
-    const docUrl = _getFallbackDocumentDataUrl();
-    if (!docUrl) return;
-    const a = document.createElement('a');
-    a.href = docUrl;
-    a.download = window._lastGeneratedDocName || 'Nota_de_Despacho.png';
-    a.click();
 }
 
 // ==============================================================================

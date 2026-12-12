@@ -32,8 +32,9 @@ Referencia técnica estructural para agentes de IA sobre el **ERP / POS Administ
 - `js/admin-users.js` — Módulo `NovaUsers` (autenticación cliente por estación/PIN, permisos y bitácora de acceso).
 - `js/admin-reports.js` — Módulo `NovaReports` (28 reportes contables, fiscales SENIAT, inventario, caja y auditoría; Excel/PDF).
 - `js/fiscal-printer.js` — Servicio `impresoraFiscalService` para puente local Node.js HKA80 (`http://localhost:8085/api`).
-- `js/fiscal-ui.js` — Módulo `NovaFiscalUI`: interfaz dedicada de Facturación Fiscal HKA80 (F2–F12, Corte X, Devoluciones, Preliminares y Pago).
-- `js/admin-app.js` (~430 KB) — Controlador UI global (navegación, POS, carrito, seriales, inventario, caja, compras, impresión térmica).
+- `js/fiscal-ui.js` — Módulo `NovaFiscalUI`: interfaz dedicada de Facturación Fiscal HKA80 (F2–F12, Corte X, Reporte Z, Devoluciones, Preliminares y Pago).
+- `js/pos-printing.js` — Motor de impresión térmica 58 mm (Jaltech) y generación de comprobantes Canvas.
+- `js/admin-app.js` (~395 KB) — Controlador UI global (navegación, POS, carrito, seriales, inventario, caja, compras).
 - `design/DESIGN.md`, `docs/*.md` — Guías de diseño y notas internas.
 - `assets/`, `productos/` — Recursos gráficos e imágenes `.webp` por SKU (excluidos de escaneo).
 
@@ -51,7 +52,8 @@ Orden obligatorio de carga en `index.html`:
 7. `js/admin-reports.js` → declara IIFE `const NovaReports` y `window.NovaReports` (lee `NovaDB`).
 8. `js/fiscal-printer.js` → declara IIFE `const impresoraFiscalService` y `window.impresoraFiscalService` (puente HKA80 en `localhost:8085`).
 9. `js/fiscal-ui.js` → declara IIFE `const NovaFiscalUI` y `window.NovaFiscalUI` (controlador del apartado dedicado Facturación Fiscal).
-10. `js/admin-app.js` → funciones globales invocadas por atributos inline (`onclick`, `oninput`, `onkeydown`) en `index.html`.
+10. `js/pos-printing.js` → funciones globales de impresión térmica 58 mm (`generateInvoiceDocument`, `buildThermal58mmHTML`, `printThermalReceipt`).
+11. `js/admin-app.js` → funciones globales invocadas por atributos inline (`onclick`, `oninput`, `onkeydown`) en `index.html`.
 
 ---
 
@@ -84,10 +86,13 @@ Orden obligatorio de carga en `index.html`:
 ## 5. Auth & Admin Boundaries
 
 - **Estaciones en `js/admin-users.js`:**
-  - `MASTER` (`role: 'admin'`, PIN configurable con valor inicial `'1005'`): acceso total.
-  - `VENTAS01`, `VENTAS02`, `VENTAS03` (`role: 'seller'`, clave igual al ID): solo crean pedidos para caja (`sendOrderToMaster`), presupuestos y clientes; bloqueados en inventario, caja, compras y configuración.
+  - `MASTER` (`role: 'admin'`) y `VENTAS01`–`VENTAS03` (`role: 'seller'`): autentican mediante **Supabase Auth** (`signInWithPassword` con JWT y `app_metadata.role`, sin contraseñas ni PINs hardcodeados en el código).
   - Sesión en `sessionStorage` (`nova_auth_session`) y estación en `localStorage` (`nova_active_station`).
-- **Frontera en Supabase (RLS):** Las 10 tablas tienen RLS habilitado con políticas abiertas `FOR ALL USING (true) WITH CHECK (true)` para la clave `publishable` del frontend. La autorización es únicamente de cliente. `[Por definir: migración futura a Supabase Auth + RLS por rol]`.
+- **Frontera en Supabase (RLS estricta por rol en `supabase_schema.sql`):**
+  - Función `public.nova_jwt_role()` lee `app_metadata.role` del JWT.
+  - `anon` (Web Pública): lectura de `productos` activos y `configuracion`; lectura/creación/actualización controlada en `clientes`.
+  - `seller` (`VENTAS01`–`03`): lectura de `productos`/`configuracion` + operación en `clientes` y `pedidos_mostrador`.
+  - `admin` (`MASTER`): acceso total a las 10 tablas (incluyendo `ventas`, `turnos_caja`, `egresos`, `proveedores`, `compras`, `movimientos_stock`).
 
 ---
 
