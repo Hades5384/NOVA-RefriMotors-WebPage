@@ -133,6 +133,7 @@ const NovaDB = (function () {
         _syncInitialInventory();
         _migrateProductDistinctNames();
         _purgeNonStandardSkus();
+        _ensureProductBarcodes();
 
         // Verificar o abrir turno de caja inicial si no existe
         _checkActiveCashShift();
@@ -161,6 +162,21 @@ const NovaDB = (function () {
         if (removed > 0) {
             _write('inventory', inv);
             console.log(`[NovaDB] Purgados ${removed} SKUs no estándar (fuera de regla 3 letras mayúsculas + guion opcional + 3 números).`);
+        }
+    }
+
+    function _ensureProductBarcodes() {
+        const inv = _read('inventory', {});
+        let changed = 0;
+        Object.keys(inv).forEach(k => {
+            const it = inv[k];
+            if (it && !it.barcode) {
+                it.barcode = String(it.id || k).toUpperCase();
+                changed++;
+            }
+        });
+        if (changed > 0) {
+            _write('inventory', inv);
         }
     }
 

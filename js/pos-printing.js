@@ -805,7 +805,7 @@ function _ensureShelfLabelsModal() {
                         <input type="text" id="shelfLabelSearchInput" class="form-input" style="flex:1; min-width:200px;"
                             placeholder="Buscar SKU o nombre de repuesto..." oninput="filterShelfLabelProducts(this.value)">
                         <label style="display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:700;">
-                            <input type="checkbox" id="shelfLabelShowPrice" checked> Incluir Precio ($)
+                            <input type="checkbox" id="shelfLabelShowPrice" checked> Incluir Precio Divisas ($)
                         </label>
                         <label style="display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:700;">
                             Copias c/u:
@@ -844,18 +844,19 @@ function filterShelfLabelProducts(q) {
     const query = String(q || '').trim().toLowerCase();
     const items = Object.values(inv)
         .filter(it => it && !it.inhabilitado && it.activo !== false)
-        .filter(it => !query || (it.id && it.id.toLowerCase().includes(query)) || (it.name && it.name.toLowerCase().includes(query)))
+        .filter(it => !query || (it.id && it.id.toLowerCase().includes(query)) || (it.barcode && String(it.barcode).toLowerCase().includes(query)) || (it.name && it.name.toLowerCase().includes(query)))
         .slice(0, 60);
 
     listEl.innerHTML = items.map(it => {
         const checked = _selectedLabelSkus.has(it.id) ? 'checked' : '';
+        const bCode = String(it.barcode || it.id).toUpperCase();
         return `
             <label style="display:flex; align-items:center; justify-content:space-between; gap:10px; padding:8px 12px; border-bottom:1px solid #f1f5f9; cursor:pointer; font-size:12.5px;">
                 <span style="display:flex; align-items:center; gap:8px;">
                     <input type="checkbox" ${checked} onchange="toggleShelfLabelProduct('${_escThermal(it.id)}', this.checked)">
                     <b>${_escThermal(it.id)}</b> — ${_escThermal(it.name)}
                 </span>
-                <span style="color:#64748b; font-size:11px;">Stock: ${it.stock ?? 0}</span>
+                <span style="color:#64748b; font-size:11px;">Cód: ${_escThermal(bCode)} · Stock: ${it.stock ?? 0}</span>
             </label>
         `;
     }).join('') || '<div style="padding:16px; text-align:center; color:#94a3b8;">Sin coincidencias.</div>';
@@ -885,15 +886,18 @@ function printShelfLabels() {
         if (!item) return;
         const p = (typeof calcularPreciosSegunAjustes === 'function')
             ? calcularPreciosSegunAjustes(item.costoCompra || 0, settings, item.porcentajeUtilidad, item.iva)
-            : { publicoUSD: 0 };
+            : { novaClientesUSD: 0, publicoUSD: 0 };
+        const priceDivisas = Number(p.novaClientesUSD || p.publicoUSD || 0);
+        const barcodeVal = String(item.barcode || item.id).toUpperCase();
         const cardHtml = `
             <div class="lbl-card">
                 <div class="lbl-top">
                     <span class="lbl-sku">${_escThermal(item.id)}</span>
-                    ${showPrice ? `<span class="lbl-price">$${p.publicoUSD.toFixed(2)}</span>` : ''}
+                    ${showPrice ? `<span class="lbl-price">$${priceDivisas.toFixed(2)}</span>` : ''}
                 </div>
                 <div class="lbl-name">${_escThermal(item.name)}</div>
-                ${buildCode39Svg(item.id, 30)}
+                ${buildCode39Svg(barcodeVal, 30)}
+                <div style="font-family:monospace; font-size:9.5px; font-weight:700; color:#475569; letter-spacing:1px;">${_escThermal(barcodeVal)}</div>
             </div>
         `;
         for (let c = 0; c < copies; c++) cards.push(cardHtml);

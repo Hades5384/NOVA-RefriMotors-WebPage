@@ -569,7 +569,7 @@ const NovaFiscalUI = (() => {
         }
         const settings = _getSettings();
         const matches = _getCatalogItems()
-            .filter(p => (p.id && p.id.toLowerCase().includes(q)) || (p.name && p.name.toLowerCase().includes(q)) || (p.model && p.model.toLowerCase().includes(q)))
+            .filter(p => (p.id && p.id.toLowerCase().includes(q)) || (p.barcode && String(p.barcode).toLowerCase().includes(q)) || (p.name && p.name.toLowerCase().includes(q)) || (p.model && p.model.toLowerCase().includes(q)))
             .slice(0, 12);
 
         if (matches.length === 0) {
