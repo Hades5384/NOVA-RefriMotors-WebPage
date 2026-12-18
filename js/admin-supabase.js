@@ -694,7 +694,10 @@ const NovaSupabase = (function () {
                     porcentaje_utilidad: util,
                     iva: ivaVal,
                     oferta: isDisabled ? null : (item.oferta || null),
-                    inhabilitado: isDisabled
+                    inhabilitado: isDisabled,
+                    barcode: item.barcode ? String(item.barcode).toUpperCase() : item.id,
+                    dynamic_type: item.dynamicType || null,
+                    rollup_items: Array.isArray(item.rollupItems) ? item.rollupItems : null
                 },
                 stock: isDisabled ? 0 : (parseInt(item.stock) || 0),
                 stock_minimo: parseInt(item.stockMinimo) || 3,
@@ -723,6 +726,21 @@ const NovaSupabase = (function () {
                     const inv = window.NovaDB.getInventory();
                     const item = inv[productId];
                     if (item) _enqueue('upsert', 'productos', _buildProductCloudRow(item));
+                }
+                return res;
+            };
+        }
+
+        // Hook de Renombrado Seguro de SKU / Código de Barras
+        const origRenameProductSku = window.NovaDB.renameProductSku;
+        if (origRenameProductSku) {
+            window.NovaDB.renameProductSku = function () {
+                const res = origRenameProductSku.apply(this, arguments);
+                if (res && res.success && res.item) {
+                    _enqueue('upsert', 'productos', _buildProductCloudRow(res.item));
+                    if (res.skuChanged && res.oldSku) {
+                        _enqueue('delete', 'productos', { id: res.oldSku });
+                    }
                 }
                 return res;
             };
@@ -833,6 +851,39 @@ const NovaSupabase = (function () {
                         });
                     }
                 }
+                return res;
+            };
+        }
+
+        // Hook de Plantillas de Venta POS (solo MASTER escribe, todos en mostrador leen)
+        const _syncPosTemplatesToCloud = () => {
+            if (!window.NovaDB || !window.NovaDB.getPosTemplates) return;
+            const payload = {
+                id: 'pos_templates',
+                empresa_lema: JSON.stringify(window.NovaDB.getPosTemplates()),
+                updated_at: new Date().toISOString()
+            };
+            _enqueue('upsert', 'configuracion', payload);
+            if (_client && _isOnline) {
+                _client.from('configuracion').upsert([payload], { onConflict: 'id' }).then(({ error }) => {
+                    if (error) console.warn('[NovaSupabase] Error guardando plantillas POS:', error);
+                    else _notifyOtherPCs('configuracion');
+                });
+            }
+        };
+        const origSavePosTemplate = window.NovaDB.savePosTemplate;
+        if (origSavePosTemplate) {
+            window.NovaDB.savePosTemplate = function () {
+                const res = origSavePosTemplate.apply(this, arguments);
+                if (res) _syncPosTemplatesToCloud();
+                return res;
+            };
+        }
+        const origDeletePosTemplate = window.NovaDB.deletePosTemplate;
+        if (origDeletePosTemplate) {
+            window.NovaDB.deletePosTemplate = function () {
+                const res = origDeletePosTemplate.apply(this, arguments);
+                if (res) _syncPosTemplatesToCloud();
                 return res;
             };
         }
@@ -1825,6 +1876,16 @@ const NovaSupabase = (function () {
                         if (typeof updateBCVDisplay === 'function') updateBCVDisplay();
                         if (typeof renderPOSCart === 'function') renderPOSCart();
                         if (typeof renderPOSCatalog === 'function') renderPOSCatalog();
+                    }
+                }
+
+                // Sincronizar Plantillas POS desde configuracion.pos_templates
+                const { data: tplRow } = await _client.from('configuracion').select('empresa_lema').eq('id', 'pos_templates').maybeSingle();
+                if (tplRow && typeof tplRow.empresa_lema === 'string' && tplRow.empresa_lema.startsWith('[')) {
+                    const prevTpl = localStorage.getItem('nova_erp_pos_templates');
+                    if (prevTpl !== tplRow.empresa_lema) {
+                        localStorage.setItem('nova_erp_pos_templates', tplRow.empresa_lema);
+                        anyChanged = true;
                     }
                 }
             } catch (cfgEx) {

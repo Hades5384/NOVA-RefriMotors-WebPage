@@ -134,6 +134,8 @@ const NovaDB = (function () {
         _migrateProductDistinctNames();
         _purgeNonStandardSkus();
         _ensureProductBarcodes();
+        _ensureSpecialDynamicProducts();
+        recalculateDynamicItems();
 
         // Verificar o abrir turno de caja inicial si no existe
         _checkActiveCashShift();
@@ -178,6 +180,169 @@ const NovaDB = (function () {
         if (changed > 0) {
             _write('inventory', inv);
         }
+    }
+
+    function _isCapilarItem(it, skuKey) {
+        if (!it || it.inhabilitado || it.activo === false) return false;
+        if (skuKey === 'TUB099' || it.dynamicType === 'capilares_avg' || it.dynamicType === 'cost_rollup') return false;
+        const nameLower = String(it.name || '').toLowerCase();
+        if (it.parentId === 'TUB-CAP-VARIANTE') return true;
+        return nameLower.includes('capilar') &&
+            String(it.category || '') === 'Refrigeración' &&
+            !nameLower.includes('evaporador') &&
+            !nameLower.includes('medidor') &&
+            !nameLower.includes('filtro') &&
+            !nameLower.includes('combo');
+    }
+
+    function getCapilaresCostAverage(invObj = null) {
+        const inv = invObj || getInventory();
+        let sum = 0;
+        let count = 0;
+        Object.keys(inv).forEach(k => {
+            const it = inv[k];
+            if (_isCapilarItem(it, k)) {
+                const c = parseFloat(it.costoCompra);
+                if (!isNaN(c) && c > 0) {
+                    sum += c;
+                    count++;
+                }
+            }
+        });
+        return {
+            average: count > 0 ? +(sum / count).toFixed(8) : 0,
+            count
+        };
+    }
+
+    function _ensureSpecialDynamicProducts() {
+        const inv = _read('inventory', {});
+        let changed = false;
+        const avgInfo = getCapilaresCostAverage(inv);
+
+        if (!inv['TUB099']) {
+            inv['TUB099'] = {
+                id: 'TUB099',
+                barcode: 'TUB099',
+                name: 'Capilares para Combos de Compresores',
+                category: 'Refrigeración',
+                model: 'Promedio Capilares',
+                description: 'Ítem automático: su costo es el promedio de todos los tubos capilares activos.',
+                costoCompra: avgInfo.average,
+                stock: 999,
+                stockMinimo: 1,
+                ubicacion: 'Almacén Central',
+                dynamicType: 'capilares_avg',
+                activo: true,
+                inhabilitado: false
+            };
+            changed = true;
+        } else if (!inv['TUB099'].dynamicType) {
+            inv['TUB099'].dynamicType = 'capilares_avg';
+            changed = true;
+        }
+
+        if (!inv['CMB001']) {
+            inv['CMB001'] = {
+                id: 'CMB001',
+                barcode: 'CMB001',
+                name: 'Combo Recopilación de Costos',
+                category: 'General',
+                model: 'Solo Suma de Costos',
+                description: 'Ítem recopilación: suma los costos de los productos seleccionados sin utilidad ni IVA adicional.',
+                costoCompra: 0,
+                porcentajeUtilidad: 0,
+                iva: 0,
+                precioFinalUSD: 0,
+                stock: 999,
+                stockMinimo: 1,
+                ubicacion: 'Almacén Central',
+                dynamicType: 'cost_rollup',
+                rollupItems: [],
+                activo: true,
+                inhabilitado: false
+            };
+            changed = true;
+        } else if (!inv['CMB001'].dynamicType) {
+            inv['CMB001'].dynamicType = 'cost_rollup';
+            inv['CMB001'].porcentajeUtilidad = 0;
+            inv['CMB001'].iva = 0;
+            if (!Array.isArray(inv['CMB001'].rollupItems)) inv['CMB001'].rollupItems = [];
+            changed = true;
+        }
+
+        if (changed) _write('inventory', inv);
+    }
+
+    function recalculateDynamicItems() {
+        const inv = _read('inventory', {});
+        let dirty = false;
+
+        // 1. Recalcular promedio de solo capilares
+        const avgInfo = getCapilaresCostAverage(inv);
+        Object.keys(inv).forEach(k => {
+            const it = inv[k];
+            if (it && it.dynamicType === 'capilares_avg') {
+                if (Math.abs((parseFloat(it.costoCompra) || 0) - avgInfo.average) > 0.0000001) {
+                    it.costoCompra = avgInfo.average;
+                    dirty = true;
+                }
+            }
+        });
+
+        // 2. Recalcular ítems de recopilación (suma exacta de costos, 0 utilidad, 0 IVA)
+        Object.keys(inv).forEach(k => {
+            const it = inv[k];
+            if (it && it.dynamicType === 'cost_rollup') {
+                const refs = Array.isArray(it.rollupItems) ? it.rollupItems : [];
+                let sumCost = 0;
+                refs.forEach(ref => {
+                    if (!ref || !ref.id || ref.id === k) return;
+                    const src = inv[ref.id];
+                    if (!src) return;
+                    const qty = Math.max(1, parseInt(ref.quantity, 10) || 1);
+                    sumCost += (parseFloat(src.costoCompra) || 0) * qty;
+                });
+                const roundedSum = +sumCost.toFixed(6);
+                const roundedFinal = +sumCost.toFixed(2);
+                if (
+                    Math.abs((parseFloat(it.costoCompra) || 0) - roundedSum) > 0.000001 ||
+                    it.porcentajeUtilidad !== 0 ||
+                    it.iva !== 0 ||
+                    Math.abs((parseFloat(it.precioFinalUSD) || 0) - roundedFinal) > 0.001
+                ) {
+                    it.costoCompra = roundedSum;
+                    it.porcentajeUtilidad = 0;
+                    it.iva = 0;
+                    it.precioFinalUSD = roundedFinal;
+                    dirty = true;
+                }
+            }
+        });
+
+        if (dirty) _write('inventory', inv);
+        return dirty;
+    }
+
+    function setCostRollupItems(productId, rollupItems, user) {
+        const inv = getInventory();
+        const item = inv[productId];
+        if (!item) return null;
+        item.dynamicType = 'cost_rollup';
+        item.rollupItems = Array.isArray(rollupItems)
+            ? rollupItems
+                .filter(r => r && r.id && r.id !== productId)
+                .map(r => ({
+                    id: String(r.id).toUpperCase(),
+                    name: String(r.name || r.id),
+                    quantity: Math.max(1, parseInt(r.quantity, 10) || 1)
+                }))
+            : [];
+        item.porcentajeUtilidad = 0;
+        item.iva = 0;
+        _write('inventory', inv);
+        recalculateDynamicItems();
+        return getInventory()[productId];
     }
 
     function _migrateProductDistinctNames() {
@@ -622,6 +787,141 @@ const NovaDB = (function () {
         return inv[code];
     }
 
+    function renameProductSku(oldSku, newSku, newBarcode, responsable = 'MASTER') {
+        const oldId = String(oldSku || '').trim();
+        const targetSku = String(newSku || oldId).trim().toUpperCase();
+        const inv = getInventory();
+        const existing = inv[oldId];
+        if (!existing) {
+            return { success: false, message: `No se encontró el producto [${oldId}] en inventario.` };
+        }
+
+        const oldBarcode = String(existing.barcode || oldId).toUpperCase();
+        const targetBarcode = String(
+            newBarcode !== undefined && newBarcode !== null && String(newBarcode).trim() !== ''
+                ? newBarcode
+                : (targetSku !== oldId && oldBarcode === oldId ? targetSku : oldBarcode)
+        ).trim().toUpperCase();
+
+        const skuChanged = (targetSku !== oldId);
+        if (skuChanged) {
+            if (!isValidSku(targetSku, true)) {
+                return {
+                    success: false,
+                    message: `El código SKU "${targetSku}" no cumple el formato estándar (3 letras mayúsculas + guion opcional + 3 números, ej: ABC123 o ABC-123).`
+                };
+            }
+            if (inv[targetSku]) {
+                return { success: false, message: `Colisión detectada: el código SKU "${targetSku}" ya está en uso por "${inv[targetSku].name || targetSku}".` };
+            }
+            const skuCol = Object.keys(inv).find(k => k !== oldId && inv[k] && (String(inv[k].id).toUpperCase() === targetSku || String(inv[k].barcode || '').toUpperCase() === targetSku));
+            if (skuCol) {
+                return { success: false, message: `Colisión detectada: "${targetSku}" ya coincide con otro producto (${skuCol}).` };
+            }
+            if (typeof products !== 'undefined' && Array.isArray(products)) {
+                const prodConflict = products.some(p =>
+                    (p.id && p.id !== oldId && String(p.id).toUpperCase() === targetSku) ||
+                    (Array.isArray(p.variants) && p.variants.some(v => v.id && v.id !== oldId && String(v.id).toUpperCase() === targetSku))
+                );
+                if (prodConflict) {
+                    return { success: false, message: `Colisión detectada en catálogo base: "${targetSku}" ya pertenece a otro artículo.` };
+                }
+            }
+        }
+
+        // Verificar colisión de código de barras con cualquier otro producto
+        const bcConflictKey = Object.keys(inv).find(k => {
+            if (k === oldId) return false;
+            const it = inv[k];
+            if (!it) return false;
+            const kUp = String(k).toUpperCase();
+            const bcUp = String(it.barcode || kUp).toUpperCase();
+            return kUp === targetBarcode || bcUp === targetBarcode;
+        });
+        if (bcConflictKey) {
+            return {
+                success: false,
+                message: `Colisión de código de barras: "${targetBarcode}" ya pertenece a [${bcConflictKey}] (${inv[bcConflictKey].name || ''}).`
+            };
+        }
+
+        const now = new Date();
+        if (skuChanged) {
+            const cloned = Object.assign({}, existing, { id: targetSku, barcode: targetBarcode });
+            delete inv[oldId];
+            inv[targetSku] = cloned;
+            _write('inventory', inv);
+
+            if (typeof products !== 'undefined' && Array.isArray(products)) {
+                products.forEach(p => {
+                    if (p.id === oldId) p.id = targetSku;
+                    if (Array.isArray(p.variants)) {
+                        p.variants.forEach(v => { if (v.id === oldId) v.id = targetSku; });
+                    }
+                });
+            }
+
+            const tpls = getPosTemplates();
+            let tplDirty = false;
+            tpls.forEach(t => {
+                if (Array.isArray(t.items)) {
+                    t.items.forEach(it => {
+                        if (it.id === oldId) { it.id = targetSku; tplDirty = true; }
+                    });
+                }
+            });
+            if (tplDirty) _write('pos_templates', tpls);
+
+            const logs = getStockLogs();
+            logs.forEach(l => {
+                if (l.productId === oldId) l.productId = targetSku;
+                if (l.productoId === oldId) l.productoId = targetSku;
+            });
+            logs.unshift({
+                id: 'LOG-' + now.getTime().toString().slice(-6),
+                productId: targetSku,
+                diff: 0,
+                newStock: parseInt(cloned.stock) || 0,
+                reason: `Renombrado código SKU: ${oldId} -> ${targetSku}`,
+                user: responsable,
+                timestamp: now.getTime(),
+                fechaStr: now.toLocaleDateString('es-VE')
+            });
+            _write('stock_logs', logs);
+
+            const priceLogs = getPriceChangeLogs();
+            let pLogsDirty = false;
+            priceLogs.forEach(pr => {
+                if (pr.sku === oldId) { pr.sku = targetSku; pLogsDirty = true; }
+            });
+            if (pLogsDirty) _write('price_change_log', priceLogs);
+
+            const sales = getSales();
+            let salesDirty = false;
+            sales.forEach(s => {
+                if (Array.isArray(s.items)) {
+                    s.items.forEach(it => { if (it.id === oldId) { it.id = targetSku; salesDirty = true; } });
+                }
+            });
+            if (salesDirty) _write('sales', sales);
+
+            const purchases = getPurchases();
+            let purDirty = false;
+            purchases.forEach(p => {
+                if (Array.isArray(p.items)) {
+                    p.items.forEach(it => { if (it.id === oldId) { it.id = targetSku; purDirty = true; } });
+                }
+            });
+            if (purDirty) _write('purchases', purchases);
+
+            return { success: true, skuChanged: true, oldSku: oldId, newSku: targetSku, barcode: targetBarcode, item: cloned };
+        }
+
+        existing.barcode = targetBarcode;
+        _write('inventory', inv);
+        return { success: true, skuChanged: false, oldSku: oldId, newSku: oldId, barcode: targetBarcode, item: existing };
+    }
+
     function deleteProduct(productId) {
         const inv = getInventory();
         if (inv[productId]) {
@@ -680,6 +980,7 @@ const NovaDB = (function () {
                 motivo: 'Ajuste de costo de compra'
             });
         }
+        recalculateDynamicItems();
         return true;
     }
 
@@ -811,6 +1112,7 @@ const NovaDB = (function () {
                 }
             });
         }
+        if (!target.dynamicType) recalculateDynamicItems();
         return true;
     }
 
@@ -926,6 +1228,64 @@ const NovaDB = (function () {
         if (logs.length > 300) logs.length = 300;
         _write('fiscal_reports_log', logs);
         return item;
+    }
+
+    function getPosTemplates() {
+        return _read('pos_templates', []);
+    }
+
+    function savePosTemplate(tpl) {
+        if (!tpl || !tpl.name) return null;
+        const list = getPosTemplates();
+        const nowIso = new Date().toISOString();
+        const cleanItems = Array.isArray(tpl.items)
+            ? tpl.items
+                .filter(it => it && it.id)
+                .map(it => ({
+                    id: String(it.id).toUpperCase(),
+                    name: String(it.name || it.id),
+                    quantity: Math.max(1, parseInt(it.quantity, 10) || 1)
+                }))
+            : [];
+        if (cleanItems.length === 0) return null;
+
+        let saved = null;
+        if (tpl.id) {
+            const idx = list.findIndex(x => x && x.id === tpl.id);
+            if (idx !== -1) {
+                list[idx] = Object.assign({}, list[idx], {
+                    name: String(tpl.name).trim(),
+                    description: String(tpl.description || '').trim(),
+                    items: cleanItems,
+                    updatedAt: nowIso,
+                    updatedBy: tpl.updatedBy || 'MASTER'
+                });
+                saved = list[idx];
+            }
+        }
+        if (!saved) {
+            saved = {
+                id: 'TPL-' + Date.now().toString().slice(-6),
+                name: String(tpl.name).trim(),
+                description: String(tpl.description || '').trim(),
+                items: cleanItems,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+                updatedBy: tpl.updatedBy || 'MASTER'
+            };
+            list.unshift(saved);
+        }
+        _write('pos_templates', list);
+        return saved;
+    }
+
+    function deletePosTemplate(tplId) {
+        if (!tplId) return false;
+        const list = getPosTemplates();
+        const filtered = list.filter(x => x && x.id !== tplId);
+        if (filtered.length === list.length) return false;
+        _write('pos_templates', filtered);
+        return true;
     }
 
     function voidSale(saleId, motivo = "Anulación solicitada en mostrador", responsable = "Responsable") {
@@ -1785,6 +2145,9 @@ const NovaDB = (function () {
         updateSaleFiscalData,
         getFiscalReportsLog,
         logFiscalReport,
+        getPosTemplates,
+        savePosTemplate,
+        deletePosTemplate,
         voidSale,
         markSaleCreditPaid,
         isSalePendingCredit,
@@ -1812,8 +2175,12 @@ const NovaDB = (function () {
         getProductPurchaseHistory,
         addNewProduct,
         updateProduct,
+        renameProductSku,
         deleteProduct,
         updateProductCost,
+        recalculateDynamicItems,
+        getCapilaresCostAverage,
+        setCostRollupItems,
         logPriceChange,
         getPriceChangeLogs,
         logSecurityEvent,

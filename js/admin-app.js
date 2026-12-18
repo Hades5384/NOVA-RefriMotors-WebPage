@@ -725,9 +725,365 @@ function setupKeyboardShortcuts() {
 }
 
 
-// ==============================================================================
+// ==========================================
+// 2B. PLANTILLAS DE PRODUCTOS EN POS (KITS)
+// ==========================================
+let _editingPosTemplateId = null;
+let _draftPosTemplateItems = [];
+
+function _isMasterTemplateAdmin() {
+    if (typeof NovaUsers === 'undefined') return true;
+    return !NovaUsers.isSeller();
+}
+
+function _escTplAttr(str) {
+    const fn = (typeof _escHtml === 'function') ? _escHtml : (s => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'));
+    return fn(str).replace(/'/g, '&#39;');
+}
+
+function _ensurePosTemplatesModal() {
+    if (document.getElementById('posTemplatesModal')) return;
+    const html = `
+        <div class="erp-modal-overlay" id="posTemplatesModal">
+            <div class="erp-modal-card" style="max-width: 760px; width: 95%;">
+                <div class="erp-modal-header">
+                    <span class="erp-modal-title" id="posTemplatesModalTitle">Plantillas de Venta (Kits de Productos)</span>
+                    <button class="erp-modal-close" onclick="closeModal('posTemplatesModal')">✕</button>
+                </div>
+                <div class="erp-modal-body" id="posTemplatesModalBody" style="max-height:72vh; overflow-y:auto;"></div>
+                <div class="erp-modal-footer" id="posTemplatesModalFooter" style="display:flex; justify-content:space-between; align-items:center; gap:10px; padding:12px 20px; border-top:1px solid #e2e8f0;"></div>
+            </div>
+        </div>
+    `;
+    document.body.insertAdjacentHTML('beforeend', html);
+}
+
+function openPosTemplatesModal() {
+    _ensurePosTemplatesModal();
+    _editingPosTemplateId = null;
+    _draftPosTemplateItems = [];
+    renderPosTemplatesListView();
+    if (typeof openModal === 'function') openModal('posTemplatesModal');
+}
+
+function renderPosTemplatesListView(searchQuery = '') {
+    const titleEl = document.getElementById('posTemplatesModalTitle');
+    const bodyEl = document.getElementById('posTemplatesModalBody');
+    const footerEl = document.getElementById('posTemplatesModalFooter');
+    if (!bodyEl || !footerEl) return;
+
+    const isAdmin = _isMasterTemplateAdmin();
+    if (titleEl) titleEl.textContent = 'Plantillas de Venta (Kits de Productos)';
+
+    const templates = (typeof NovaDB !== 'undefined' && NovaDB.getPosTemplates) ? NovaDB.getPosTemplates() : [];
+    const q = String(searchQuery || '').trim().toLowerCase();
+    const filtered = templates.filter(t =>
+        !q ||
+        (t.name && t.name.toLowerCase().includes(q)) ||
+        (t.description && t.description.toLowerCase().includes(q)) ||
+        (Array.isArray(t.items) && t.items.some(it => (it.name && it.name.toLowerCase().includes(q)) || (it.id && it.id.toLowerCase().includes(q))))
+    );
+
+    const inv = (typeof NovaDB !== 'undefined' && NovaDB.getInventory) ? NovaDB.getInventory() : {};
+    const settings = (typeof NovaDB !== 'undefined' && NovaDB.getSettings) ? NovaDB.getSettings() : { tasaBCV: 915.75 };
+
+    const cardsHtml = filtered.length === 0
+        ? `<div style="text-align:center; padding:36px 16px; color:#94a3b8; font-weight:600;">
+                ${templates.length === 0
+                    ? (isAdmin ? 'Aún no hay plantillas creadas. Pulsa <b>+ Nueva Plantilla</b> para armar un kit (ej. compresor + materiales).' : 'No hay plantillas disponibles aún. Solicita a MASTER crear las plantillas.')
+                    : 'No se encontraron plantillas con ese filtro.'}
+           </div>`
+        : filtered.map(t => {
+            let estUSD = 0;
+            const itemsSummary = (t.items || []).map(it => {
+                const invItem = inv[it.id];
+                if (invItem) {
+                    const c = calcularPreciosSegunAjustes(invItem.costoCompra || 0, settings, invItem.porcentajeUtilidad, invItem.iva);
+                    estUSD += c.publicoUSD * (it.quantity || 1);
+                }
+                return `<span style="display:inline-block; background:#f1f5f9; border:1px solid #e2e8f0; border-radius:6px; padding:2px 7px; font-size:11px; color:#334155;"><b>${it.quantity}x</b> ${_escHtml(it.name || it.id)}</span>`;
+            }).join(' ');
+            const estBs = estUSD * (parseFloat(settings.tasaBCV) || 915.75);
+
+            return `
+                <div style="border:1px solid var(--border-color); border-radius:12px; padding:14px 16px; background:#ffffff; display:flex; flex-direction:column; gap:10px;">
+                    <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:12px; flex-wrap:wrap;">
+                        <div>
+                            <div style="font-size:14.5px; font-weight:800; color:#0f172a;">${_escHtml(t.name)}</div>
+                            ${t.description ? `<div style="font-size:12px; color:#64748b; margin-top:2px;">${_escHtml(t.description)}</div>` : ''}
+                        </div>
+                        <div style="text-align:right;">
+                            <div style="font-size:13.5px; font-weight:800; color:#00458a;">$${estUSD.toFixed(2)}</div>
+                            <div style="font-size:11px; color:#64748b;">Ref. Bs. ${estBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
+                        </div>
+                    </div>
+                    <div style="display:flex; flex-wrap:wrap; gap:5px;">${itemsSummary}</div>
+                    <div style="display:flex; justify-content:flex-end; gap:8px; padding-top:6px; border-top:1px solid #f1f5f9;">
+                        ${isAdmin ? `
+                            <button type="button" class="ticket-btn-sm" onclick="openPosTemplateEditor('${_escTplAttr(t.id)}')">Editar</button>
+                            <button type="button" class="ticket-btn-sm" style="color:#b91c1c; border-color:#fca5a5;" onclick="deletePosTemplateConfirm('${_escTplAttr(t.id)}')">Eliminar</button>
+                        ` : ''}
+                        <button type="button" class="header-action-btn btn-primary-action" style="padding:6px 14px; font-size:12px;" onclick="applyPosTemplate('${_escTplAttr(t.id)}')">
+                            Cargar al Ticket
+                        </button>
+                    </div>
+                </div>
+            `;
+        }).join('');
+
+    bodyEl.innerHTML = `
+        <div style="display:flex; gap:10px; margin-bottom:14px; align-items:center;">
+            <input type="text" id="posTplSearchInput" class="form-input" style="flex:1;"
+                value="${_escTplAttr(searchQuery)}" placeholder="Buscar plantilla por nombre o repuesto..."
+                oninput="renderPosTemplatesListView(this.value)">
+        </div>
+        <div style="display:flex; flex-direction:column; gap:10px;">${cardsHtml}</div>
+    `;
+
+    footerEl.innerHTML = `
+        <div style="font-size:11.5px; color:#64748b;">
+            ${isAdmin ? 'Modo MASTER: puedes crear, editar o eliminar plantillas.' : 'Modo Mostrador: selecciona una plantilla para cargarla al ticket.'}
+        </div>
+        <div style="display:flex; gap:8px;">
+            <button type="button" class="header-action-btn btn-secondary-action" onclick="closeModal('posTemplatesModal')">Cerrar</button>
+            ${isAdmin ? `<button type="button" class="header-action-btn btn-primary-action" id="btnNewPosTemplate" onclick="openPosTemplateEditor(null)">+ Nueva Plantilla</button>` : ''}
+        </div>
+    `;
+}
+
+function openPosTemplateEditor(tplId = null) {
+    if (!_isMasterTemplateAdmin()) {
+        showNovaAlert({ title: 'Acceso Restringido', message: 'Solo el usuario MASTER puede crear o modificar plantillas.', type: 'warning' });
+        return;
+    }
+    _ensurePosTemplatesModal();
+    _editingPosTemplateId = tplId;
+    let existing = null;
+    if (tplId && typeof NovaDB !== 'undefined' && NovaDB.getPosTemplates) {
+        existing = NovaDB.getPosTemplates().find(t => t && t.id === tplId) || null;
+    }
+    _draftPosTemplateItems = existing && Array.isArray(existing.items)
+        ? existing.items.map(it => Object.assign({}, it))
+        : [];
+
+    const titleEl = document.getElementById('posTemplatesModalTitle');
+    const bodyEl = document.getElementById('posTemplatesModalBody');
+    const footerEl = document.getElementById('posTemplatesModalFooter');
+    if (titleEl) titleEl.textContent = existing ? 'Editar Plantilla (MASTER)' : 'Nueva Plantilla (MASTER)';
+
+    bodyEl.innerHTML = `
+        <div style="display:flex; flex-direction:column; gap:12px;">
+            <div class="form-row-2" style="gap:12px;">
+                <div class="form-group" style="margin-bottom:0;">
+                    <label style="font-size:12px; font-weight:700; display:block; margin-bottom:4px;">Nombre de la Plantilla: *</label>
+                    <input type="text" id="posTplNameInput" class="form-input" value="${_escTplAttr(existing ? existing.name : '')}" placeholder="Ej: Kit Instalación Compresor 12000 BTU">
+                </div>
+                <div class="form-group" style="margin-bottom:0;">
+                    <label style="font-size:12px; font-weight:700; display:block; margin-bottom:4px;">Descripción (opcional):</label>
+                    <input type="text" id="posTplDescInput" class="form-input" value="${_escTplAttr(existing ? existing.description : '')}" placeholder="Ej: Incluye filtro, varillas, gas y capacitor">
+                </div>
+            </div>
+
+            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; background:#f8fafc; padding:10px 12px; border-radius:10px; border:1px solid var(--border-color);">
+                <div style="position:relative; flex:1; min-width:220px;">
+                    <input type="text" id="posTplProdSearch" class="form-input" placeholder="Buscar producto por SKU o nombre para agregar a la plantilla..."
+                        oninput="filterPosTplProductPicker(this.value)">
+                    <div id="posTplProdResults" style="display:none; position:absolute; top:calc(100% + 4px); left:0; right:0; background:#fff; border:1px solid #cbd5e1; border-radius:8px; box-shadow:var(--shadow-lg); max-height:200px; overflow-y:auto; z-index:50;"></div>
+                </div>
+                ${posCart.length > 0 ? `<button type="button" class="header-action-btn btn-secondary-action" onclick="importCurrentCartToTemplateDraft()" style="font-size:11.5px; padding:7px 11px;">Importar del Ticket (${posCart.length})</button>` : ''}
+            </div>
+
+            <div id="posTplDraftItemsBox" style="border:1px solid var(--border-color); border-radius:10px; overflow:hidden;"></div>
+        </div>
+    `;
+
+    footerEl.innerHTML = `
+        <button type="button" class="header-action-btn btn-secondary-action" onclick="renderPosTemplatesListView()">Volver</button>
+        <div style="display:flex; gap:8px;">
+            <button type="button" class="header-action-btn btn-secondary-action" onclick="closeModal('posTemplatesModal')">Cancelar</button>
+            <button type="button" class="header-action-btn btn-primary-action" onclick="savePosTemplateFromModal()">Guardar Plantilla</button>
+        </div>
+    `;
+
+    renderPosTplDraftItems();
+}
+
+function renderPosTplDraftItems() {
+    const box = document.getElementById('posTplDraftItemsBox');
+    if (!box) return;
+    if (_draftPosTemplateItems.length === 0) {
+        box.innerHTML = '<div style="padding:22px; text-align:center; color:#94a3b8; font-size:12.5px;">Agrega productos usando el buscador superior o impórtalos del ticket actual.</div>';
+        return;
+    }
+    box.innerHTML = `
+        <table style="width:100%; border-collapse:collapse; font-size:12.5px;">
+            <thead>
+                <tr style="background:#f1f5f9; text-align:left;">
+                    <th style="padding:8px 10px;">SKU</th>
+                    <th style="padding:8px 10px;">Producto</th>
+                    <th style="padding:8px 10px; width:95px; text-align:center;">Cantidad</th>
+                    <th style="padding:8px 10px; width:70px; text-align:center;">Quitar</th>
+                </tr>
+            </thead>
+            <tbody>
+                ${_draftPosTemplateItems.map((it, idx) => `
+                    <tr style="border-top:1px solid #f1f5f9;">
+                        <td style="padding:7px 10px; font-weight:800; color:#00458a;">${_escHtml(it.id)}</td>
+                        <td style="padding:7px 10px;">${_escHtml(it.name)}</td>
+                        <td style="padding:7px 10px; text-align:center;">
+                            <input type="number" min="1" value="${it.quantity}" style="width:65px; text-align:center; padding:4px; border:1px solid #cbd5e1; border-radius:6px;"
+                                onchange="updatePosTplDraftQty(${idx}, this.value)">
+                        </td>
+                        <td style="padding:7px 10px; text-align:center;">
+                            <button type="button" class="ticket-btn-sm" style="color:#b91c1c;" onclick="removePosTplDraftItem(${idx})">✕</button>
+                        </td>
+                    </tr>
+                `).join('')}
+            </tbody>
+        </table>
+    `;
+}
+
+function filterPosTplProductPicker(q) {
+    const resEl = document.getElementById('posTplProdResults');
+    if (!resEl) return;
+    const txt = String(q || '').trim().toLowerCase();
+    if (!txt) { resEl.style.display = 'none'; return; }
+    const inv = (typeof NovaDB !== 'undefined' && NovaDB.getInventory) ? NovaDB.getInventory() : {};
+    const matches = Object.values(inv)
+        .filter(it => it && !it.inhabilitado && it.activo !== false)
+        .filter(it => (it.id && it.id.toLowerCase().includes(txt)) || (it.name && it.name.toLowerCase().includes(txt)))
+        .slice(0, 12);
+
+    resEl.innerHTML = matches.map(it => `
+        <div style="padding:8px 12px; border-bottom:1px solid #f1f5f9; cursor:pointer; font-size:12px; display:flex; justify-content:space-between;"
+            onclick="addPosTplDraftProduct('${_escTplAttr(it.id)}')">
+            <span><b>${_escHtml(it.id)}</b> — ${_escHtml(it.name)}</span>
+            <span style="color:#64748b;">Stock: ${it.stock ?? 0}</span>
+        </div>
+    `).join('') || '<div style="padding:10px; color:#94a3b8; font-size:12px;">Sin resultados.</div>';
+    resEl.style.display = 'block';
+}
+
+function addPosTplDraftProduct(sku) {
+    const inv = (typeof NovaDB !== 'undefined' && NovaDB.getInventory) ? NovaDB.getInventory() : {};
+    const prod = inv[sku];
+    if (!prod) return;
+    const existing = _draftPosTemplateItems.find(x => x.id === sku);
+    if (existing) existing.quantity += 1;
+    else _draftPosTemplateItems.push({ id: prod.id, name: prod.name || prod.id, quantity: 1 });
+    const inp = document.getElementById('posTplProdSearch');
+    const res = document.getElementById('posTplProdResults');
+    if (inp) inp.value = '';
+    if (res) res.style.display = 'none';
+    renderPosTplDraftItems();
+}
+
+function importCurrentCartToTemplateDraft() {
+    posCart.forEach(c => {
+        const existing = _draftPosTemplateItems.find(x => x.id === c.id);
+        if (existing) existing.quantity += (parseInt(c.quantity, 10) || 1);
+        else _draftPosTemplateItems.push({ id: c.id, name: c.name || c.id, quantity: parseInt(c.quantity, 10) || 1 });
+    });
+    renderPosTplDraftItems();
+}
+
+function updatePosTplDraftQty(idx, val) {
+    if (!_draftPosTemplateItems[idx]) return;
+    _draftPosTemplateItems[idx].quantity = Math.max(1, parseInt(val, 10) || 1);
+}
+
+function removePosTplDraftItem(idx) {
+    _draftPosTemplateItems.splice(idx, 1);
+    renderPosTplDraftItems();
+}
+
+function savePosTemplateFromModal() {
+    if (!_isMasterTemplateAdmin()) return;
+    const name = document.getElementById('posTplNameInput')?.value.trim();
+    const desc = document.getElementById('posTplDescInput')?.value.trim();
+    if (!name) {
+        showNovaAlert({ title: 'Nombre Requerido', message: 'Escribe un nombre para la plantilla.', type: 'warning' });
+        return;
+    }
+    if (_draftPosTemplateItems.length === 0) {
+        showNovaAlert({ title: 'Sin Productos', message: 'Agrega al menos un producto a la plantilla.', type: 'warning' });
+        return;
+    }
+    const user = (typeof NovaUsers !== 'undefined') ? NovaUsers.getCurrentUser() : { name: 'MASTER' };
+    NovaDB.savePosTemplate({
+        id: _editingPosTemplateId,
+        name,
+        description: desc,
+        items: _draftPosTemplateItems,
+        updatedBy: user.name
+    });
+    renderPosTemplatesListView();
+}
+
+function deletePosTemplateConfirm(tplId) {
+    if (!_isMasterTemplateAdmin()) {
+        showNovaAlert({ title: 'Acceso Restringido', message: 'Solo MASTER puede eliminar plantillas.', type: 'warning' });
+        return;
+    }
+    if (typeof NovaDB !== 'undefined' && NovaDB.deletePosTemplate) {
+        NovaDB.deletePosTemplate(tplId);
+    }
+    renderPosTemplatesListView();
+}
+
+function applyPosTemplate(tplId) {
+    const templates = (typeof NovaDB !== 'undefined' && NovaDB.getPosTemplates) ? NovaDB.getPosTemplates() : [];
+    const tpl = templates.find(t => t && t.id === tplId);
+    if (!tpl || !Array.isArray(tpl.items)) return;
+
+    const inv = (typeof NovaDB !== 'undefined' && NovaDB.getInventory) ? NovaDB.getInventory() : {};
+    let loadedCount = 0;
+    const skipped = [];
+
+    tpl.items.forEach(it => {
+        const invItem = inv[it.id];
+        if (!invItem || invItem.inhabilitado || invItem.activo === false) {
+            skipped.push(`${it.name || it.id} (inhabilitado)`);
+            return;
+        }
+        const avail = NovaDB.getStock(it.id);
+        if (avail <= 0) {
+            skipped.push(`${invItem.name || it.id} (agotado)`);
+            return;
+        }
+        const existingInCart = posCart.find(c => c.id === it.id);
+        const alreadyQty = existingInCart ? existingInCart.quantity : 0;
+        const canAdd = Math.min(it.quantity || 1, Math.max(0, avail - alreadyQty));
+        if (canAdd <= 0) {
+            skipped.push(`${invItem.name || it.id} (stock máx. alcanzado)`);
+            return;
+        }
+        for (let k = 0; k < canAdd; k++) {
+            addToPOSCart(it.id);
+        }
+        loadedCount++;
+        if (canAdd < (it.quantity || 1)) {
+            skipped.push(`${invItem.name || it.id} (solo ${canAdd}/${it.quantity} en stock)`);
+        }
+    });
+
+    if (typeof closeModal === 'function') closeModal('posTemplatesModal');
+
+    if (skipped.length > 0) {
+        showNovaAlert({
+            title: `Plantilla "${_escHtml(tpl.name)}" Cargada`,
+            message: `Se cargaron <b>${loadedCount}</b> renglones al ticket.<br><small style="color:#b45309;">Observaciones de inventario: ${skipped.map(_escHtml).join(', ')}</small>`,
+            type: 'warning'
+        });
+    } else if (typeof showToast === 'function') {
+        showToast(`Plantilla "${tpl.name}" cargada al ticket`, 'success');
+    }
+}
+
+// ==========================================
 // 2. MÓDULO: PUNTO DE VENTA (POS) Y FACTURACIÓN
-// ==============================================================================
+// ==========================================
 function initPOS() {
     renderPOSCategoryPills();
     renderPOSCustomerSelect();
@@ -1452,8 +1808,9 @@ function calcularPreciosSegunAjustes(costoCompra, settings, customUtil, customIv
 
     const subtotal = costoCompra * utilFactor;
     const novaClientesUSD = subtotal * ivaFactor;
-    const publicoBs = novaClientesUSD * tasaInt;
-    const publicoUSD = publicoBs / tasaBCV;
+    const isPureCostRollup = (customUtil === 0 && customIva === 0);
+    const publicoBs = isPureCostRollup ? (costoCompra * tasaBCV) : (novaClientesUSD * tasaInt);
+    const publicoUSD = isPureCostRollup ? costoCompra : (publicoBs / tasaBCV);
 
     return { 
         novaClientesUSD, 
@@ -2709,6 +3066,180 @@ function renderInventoryTable() {
     }
 }
 
+let _draftRollupItems = [];
+let _activeDynamicProdId = null;
+
+function _ensureEditProductDynamicBox() {
+    let box = document.getElementById('editProdDynamicBox');
+    if (box) return box;
+    const descEl = document.getElementById('editProdDetailedDesc');
+    const anchor = descEl ? descEl.closest('.form-group') : null;
+    if (!anchor || !anchor.parentNode) return null;
+    box = document.createElement('div');
+    box.id = 'editProdDynamicBox';
+    box.style.marginBottom = '16px';
+    box.style.display = 'none';
+    anchor.parentNode.insertBefore(box, anchor.nextSibling);
+    return box;
+}
+
+function _setupEditProductDynamicUI(productId, item) {
+    const box = _ensureEditProductDynamicBox();
+    const costInp = document.getElementById('editProdCosto');
+    const utilInp = document.getElementById('editProdUtilidad');
+    const ivaInp = document.getElementById('editProdIva');
+    _activeDynamicProdId = productId;
+    _draftRollupItems = [];
+
+    if (costInp) { costInp.readOnly = false; costInp.style.background = ''; }
+    if (utilInp) { utilInp.readOnly = false; utilInp.style.background = ''; }
+    if (ivaInp) { ivaInp.readOnly = false; ivaInp.style.background = ''; }
+    if (!box) return;
+
+    if (item && item.dynamicType === 'capilares_avg') {
+        const avgInfo = (typeof NovaDB.getCapilaresCostAverage === 'function')
+            ? NovaDB.getCapilaresCostAverage()
+            : { average: item.costoCompra || 0, count: 0 };
+        if (costInp) {
+            costInp.value = avgInfo.average.toFixed(4);
+            costInp.readOnly = true;
+            costInp.style.background = '#f1f5f9';
+        }
+        box.style.display = 'block';
+        box.innerHTML = `
+            <div style="background:#eff6ff; border:1px solid #bfdbfe; border-radius:8px; padding:10px 14px; font-size:12px; color:#1e40af;">
+                <b>Cálculo Automático (Solo Capilares):</b> El costo de este ítem (<b>$${avgInfo.average.toFixed(4)} USD</b>) se calcula automáticamente como el promedio de los <b>${avgInfo.count}</b> tubos capilares activos y se actualiza cuando cambia el costo de cualquier capilar.
+            </div>
+        `;
+    } else if (item && item.dynamicType === 'cost_rollup') {
+        _draftRollupItems = Array.isArray(item.rollupItems) ? item.rollupItems.map(r => Object.assign({}, r)) : [];
+        if (costInp) { costInp.readOnly = true; costInp.style.background = '#f1f5f9'; }
+        if (utilInp) { utilInp.value = '0'; utilInp.readOnly = true; utilInp.style.background = '#f1f5f9'; }
+        if (ivaInp) { ivaInp.value = '0'; ivaInp.readOnly = true; ivaInp.style.background = '#f1f5f9'; }
+        box.style.display = 'block';
+        box.innerHTML = `
+            <div style="background:#f8fafc; border:1px solid #cbd5e1; border-radius:10px; padding:12px 14px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; flex-wrap:wrap; gap:6px;">
+                    <span style="font-size:12px; font-weight:800; color:#0f172a;">RECOPILACIÓN DE PRODUCTOS (SOLO SUMA DE COSTOS — 0% UTILIDAD / 0% IVA)</span>
+                    <span id="editRollupSumBadge" style="font-size:12.5px; font-weight:900; color:#00458a;">Total: $0.00</span>
+                </div>
+                <div style="position:relative; margin-bottom:10px;">
+                    <input type="text" id="editRollupSearchInput" class="form-input" placeholder="Buscar producto por SKU o nombre para sumar su costo..."
+                        oninput="filterEditRollupPicker(this.value)">
+                    <div id="editRollupSearchResults" style="display:none; position:absolute; top:calc(100% + 4px); left:0; right:0; background:#fff; border:1px solid #cbd5e1; border-radius:8px; box-shadow:var(--shadow-lg); max-height:180px; overflow-y:auto; z-index:50;"></div>
+                </div>
+                <div id="editRollupItemsTableBox" style="border:1px solid #e2e8f0; border-radius:8px; background:#fff; overflow:hidden;"></div>
+            </div>
+        `;
+        renderEditRollupItems();
+    } else {
+        box.style.display = 'none';
+        box.innerHTML = '';
+    }
+}
+
+function renderEditRollupItems() {
+    const tblBox = document.getElementById('editRollupItemsTableBox');
+    const sumBadge = document.getElementById('editRollupSumBadge');
+    const costInp = document.getElementById('editProdCosto');
+    if (!tblBox) return;
+
+    const inv = (typeof NovaDB !== 'undefined' && NovaDB.getInventory) ? NovaDB.getInventory() : {};
+    let totalSum = 0;
+
+    if (_draftRollupItems.length === 0) {
+        tblBox.innerHTML = '<div style="padding:14px; text-align:center; color:#94a3b8; font-size:12px;">Sin productos seleccionados. Agrega los productos cuyo costo deseas sumar.</div>';
+    } else {
+        const rowsHtml = _draftRollupItems.map((r, idx) => {
+            const src = inv[r.id];
+            const unitCost = src ? (parseFloat(src.costoCompra) || 0) : 0;
+            const qty = Math.max(1, parseInt(r.quantity, 10) || 1);
+            const sub = unitCost * qty;
+            totalSum += sub;
+            return `
+                <tr style="border-top:1px solid #f1f5f9;">
+                    <td style="padding:6px 8px; font-weight:800; color:#00458a;">${_escHtml(r.id)}</td>
+                    <td style="padding:6px 8px;">${_escHtml(src ? src.name : (r.name || r.id))}</td>
+                    <td style="padding:6px 8px; text-align:center;">
+                        <input type="number" min="1" value="${qty}" style="width:55px; text-align:center; padding:3px; border:1px solid #cbd5e1; border-radius:5px;"
+                            onchange="updateEditRollupQty(${idx}, this.value)">
+                    </td>
+                    <td style="padding:6px 8px; text-align:right;">$${unitCost.toFixed(2)}</td>
+                    <td style="padding:6px 8px; text-align:right; font-weight:800;">$${sub.toFixed(2)}</td>
+                    <td style="padding:6px 8px; text-align:center;">
+                        <button type="button" class="ticket-btn-sm" style="color:#b91c1c;" onclick="removeEditRollupItem(${idx})">✕</button>
+                    </td>
+                </tr>
+            `;
+        }).join('');
+        tblBox.innerHTML = `
+            <table style="width:100%; border-collapse:collapse; font-size:11.5px;">
+                <thead>
+                    <tr style="background:#f1f5f9; text-align:left;">
+                        <th style="padding:6px 8px;">SKU</th>
+                        <th style="padding:6px 8px;">Producto</th>
+                        <th style="padding:6px 8px; text-align:center;">Cant.</th>
+                        <th style="padding:6px 8px; text-align:right;">Costo</th>
+                        <th style="padding:6px 8px; text-align:right;">Subtotal</th>
+                        <th style="padding:6px 8px; text-align:center;">Quitar</th>
+                    </tr>
+                </thead>
+                <tbody>${rowsHtml}</tbody>
+            </table>
+        `;
+    }
+
+    if (sumBadge) sumBadge.textContent = `Suma Total Costos: $${totalSum.toFixed(2)} USD`;
+    if (costInp) costInp.value = totalSum.toFixed(4);
+    if (typeof calculateEditProductPrice === 'function') calculateEditProductPrice();
+}
+
+function filterEditRollupPicker(q) {
+    const resEl = document.getElementById('editRollupSearchResults');
+    if (!resEl) return;
+    const txt = String(q || '').trim().toLowerCase();
+    if (!txt) { resEl.style.display = 'none'; return; }
+    const inv = (typeof NovaDB !== 'undefined' && NovaDB.getInventory) ? NovaDB.getInventory() : {};
+    const matches = Object.values(inv)
+        .filter(it => it && it.id !== _activeDynamicProdId && !it.inhabilitado && it.activo !== false)
+        .filter(it => (it.id && it.id.toLowerCase().includes(txt)) || (it.name && it.name.toLowerCase().includes(txt)))
+        .slice(0, 10);
+
+    resEl.innerHTML = matches.map(it => `
+        <div style="padding:7px 10px; border-bottom:1px solid #f1f5f9; cursor:pointer; font-size:12px; display:flex; justify-content:space-between;"
+            onclick="addEditRollupProduct('${_escTplAttr(it.id)}')">
+            <span><b>${_escHtml(it.id)}</b> — ${_escHtml(it.name)}</span>
+            <span style="color:#00458a; font-weight:700;">Costo: $${(parseFloat(it.costoCompra) || 0).toFixed(2)}</span>
+        </div>
+    `).join('') || '<div style="padding:10px; color:#94a3b8; font-size:12px;">Sin resultados.</div>';
+    resEl.style.display = 'block';
+}
+
+function addEditRollupProduct(sku) {
+    const inv = (typeof NovaDB !== 'undefined' && NovaDB.getInventory) ? NovaDB.getInventory() : {};
+    const prod = inv[sku];
+    if (!prod || sku === _activeDynamicProdId) return;
+    const existing = _draftRollupItems.find(x => x.id === sku);
+    if (existing) existing.quantity += 1;
+    else _draftRollupItems.push({ id: prod.id, name: prod.name || prod.id, quantity: 1 });
+    const inp = document.getElementById('editRollupSearchInput');
+    const res = document.getElementById('editRollupSearchResults');
+    if (inp) inp.value = '';
+    if (res) res.style.display = 'none';
+    renderEditRollupItems();
+}
+
+function updateEditRollupQty(idx, val) {
+    if (!_draftRollupItems[idx]) return;
+    _draftRollupItems[idx].quantity = Math.max(1, parseInt(val, 10) || 1);
+    renderEditRollupItems();
+}
+
+function removeEditRollupItem(idx) {
+    _draftRollupItems.splice(idx, 1);
+    renderEditRollupItems();
+}
+
 function openEditProductModal(productId) {
     const inv = NovaDB.getInventory();
     const prods = (typeof products !== 'undefined' && Array.isArray(products)) ? products : [];
@@ -2738,6 +3269,10 @@ function openEditProductModal(productId) {
 
     // Poblar campos
     document.getElementById('editProdId').value = productId;
+    const skuInput = document.getElementById('editProdSkuInput');
+    const barcodeInput = document.getElementById('editProdBarcodeInput');
+    if (skuInput) skuInput.value = productId;
+    if (barcodeInput) barcodeInput.value = String(item.barcode || productId).toUpperCase();
     const badgeCode = document.getElementById('editProdCodeBadge');
     if (badgeCode) badgeCode.innerText = productId;
     const curStock = parseInt(item.stock) || 0;
@@ -2762,6 +3297,7 @@ function openEditProductModal(productId) {
 
     const inpName = document.getElementById('editProdName');
     if (inpName) inpName.value = currentName;
+    _setupEditProductDynamicUI(productId, item);
 
     const inpDetailed = document.getElementById('editProdDetailedDesc');
     if (inpDetailed) inpDetailed.value = currentDetailed;
@@ -2970,6 +3506,8 @@ function deleteEditedProductFromModal() {
 
 function saveEditedProduct() {
     const id = document.getElementById('editProdId').value;
+    const rawNewSku = (document.getElementById('editProdSkuInput')?.value || id).trim().toUpperCase();
+    const rawNewBarcode = (document.getElementById('editProdBarcodeInput')?.value || '').trim().toUpperCase();
     const isDisabled = !!document.getElementById('editProdDisabled')?.checked;
     const name = document.getElementById('editProdName').value.trim();
     const category = document.getElementById('editProdCategory')?.value || undefined;
@@ -2998,8 +3536,35 @@ function saveEditedProduct() {
         return;
     }
 
+    let targetId = id;
+    if (!isDisabled && typeof NovaDB.renameProductSku === 'function') {
+        const curInvItem = (NovaDB.getInventory() || {})[id];
+        const curBarcode = curInvItem ? String(curInvItem.barcode || id).toUpperCase() : id;
+        const codeChanged = (rawNewSku && rawNewSku !== id) || (rawNewBarcode && rawNewBarcode !== curBarcode);
+        if (codeChanged) {
+            const renRes = NovaDB.renameProductSku(id, rawNewSku || id, rawNewBarcode, responsable);
+            if (!renRes || !renRes.success) {
+                showNovaAlert({
+                    title: "Código Inválido o Duplicado",
+                    message: (renRes && renRes.message) ? renRes.message : "No se pudo cambiar el código porque colisiona con otro producto.",
+                    type: "error"
+                });
+                return;
+            }
+            targetId = renRes.newSku;
+            if (Array.isArray(posCart)) {
+                posCart.forEach(c => { if (c.id === id) c.id = targetId; });
+            }
+        }
+    }
+
+    const editedItemCheck = (NovaDB.getInventory() || {})[targetId];
+    if (!isDisabled && editedItemCheck && editedItemCheck.dynamicType === 'cost_rollup' && typeof NovaDB.setCostRollupItems === 'function') {
+        NovaDB.setCostRollupItems(targetId, _draftRollupItems, responsable);
+    }
+
     if (isDisabled) {
-        NovaDB.updateProduct(id, {
+        NovaDB.updateProduct(targetId, {
             inhabilitado: true,
             usuario: responsable,
             motivo: 'Código inhabilitado y vaciado para uso futuro'
@@ -3040,7 +3605,7 @@ function saveEditedProduct() {
         };
     }
 
-    NovaDB.updateProduct(id, {
+    NovaDB.updateProduct(targetId, {
         inhabilitado: false,
         name,
         category,
@@ -3455,7 +4020,7 @@ function renameCategoryGlobal(oldName) {
     let movedCount = 0;
     Object.keys(inv).forEach(id => {
         if ((inv[id].category || 'General') === oldName) {
-            NovaDB.updateProduct(id, { category: trimmed, motivo: `Renombramiento categoría ${oldName} -> ${trimmed}` });
+            NovaDB.updateProduct(targetId, { category: trimmed, motivo: `Renombramiento categoría ${oldName} -> ${trimmed}` });
             movedCount++;
         }
     });
